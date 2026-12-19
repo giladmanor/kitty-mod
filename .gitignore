@@ -14,3 +14,6 @@ wp12199523-3492673823.jpg
 *.swp
 *~
 *.log
+
+# Local background images: never committed
+background-images/

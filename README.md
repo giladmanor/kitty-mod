@@ -23,7 +23,9 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
 
 ## Screenshots
 
-_Coming soon._ Screenshots will live in [`docs/screenshots/`](docs/screenshots/).
+A photo from `background-images/` behind a Claude Code session in Ghostty, at the default 35% brightness. The lines near the bottom saying "Prompt dropped by a hook: Changing the background to …" are the mod answering `switch to another image` itself.
+
+![kitty-mod background image behind a Claude Code session](docs/screenshots/background-books.jpg)
 
 ## Installation
 

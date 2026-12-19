@@ -307,7 +307,7 @@ function parseCommand(text: string): Command | null {
     return null
   }
   const target = change[1]!.trim()
-  if (/^(?:a\s+)?random(?:\s+(?:image|picture|one|choice))?(?:\s+from\s+.*)?$/i.test(target)) {
+  if (/^(?:a\s+)?random(?:\s+(?:image|picture|photo|one|choice))?(?:\s+(?:from|in|of)\s+.*)?$/i.test(target)) {
     return { kind: 'random' }
   }
   const path = unquote(target)

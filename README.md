@@ -10,8 +10,9 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
 - **Change it by asking** (available now): type one of these at the prompt. The mod handles it itself; it is not sent to the model.
   - `change background to <image path>` or `change wallpaper to <image path>`
   - `change the background image to a random choice from background-images/`, or just `switch to another image` / `next background`
-  - `cycle backgrounds`: the first 3 images of the images folder, one every 5 seconds
+  - `cycle backgrounds`: the first 3 images of the images folder, one every 15 seconds
   - `cycle backgrounds <folder>`: every image in that folder; add `recursively` to include its subfolders
+  - `cycle every <n> seconds` (or `set the cycle interval to <n>`): changes the pace, also while cycling, and saves it in the `interval` option
   - `stop cycling`
 - **Transitions** (available now): each change blends the new image in over the old one, a 1.5 s fade by default.
   - `use the <name> transition` or `set transition to <name>` saves the choice in the mod's `transition` option
@@ -70,7 +71,7 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | `folder` | `background-images` | Folder of images for "random" and "cycle backgrounds", absolute or relative to the mod's folder. |
 | `brightness` | `35` | Background brightness, 0 to 100. Lower keeps text easier to read. |
 | `fade` | `1.5` | Cross-fade duration in seconds; `0` switches at once. |
-| `interval` | `5` | Seconds between images while cycling. |
+| `interval` | `15` | Seconds between images while cycling. |
 | `cycleCount` | `3` | How many images, from the start of the folder (by name), a plain `cycle backgrounds` goes through. `cycle backgrounds <folder>` uses all of that folder's images. |
 | `transition` | `fade` | How one image turns into the next: `none`, `fade`, or any name from `list transitions`. |
 

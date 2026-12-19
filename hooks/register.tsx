@@ -14,7 +14,7 @@ import type { EngineInterface, Register } from 'claude-code'
  * - on a resize (seen through the fullscreen `Underlay` layer), the same image again;
  * - on a prompt such as "change background to ~/pics/sea.jpg", "change wallpaper
  *   to <path>", "change the background image to a random image",
- *   "cycle backgrounds [<folder>] [recursively]", "stop cycling",
+ *   "cycle backgrounds [<folder>] [recursively]", "cycle every <n> seconds", "stop cycling",
  *   "use the <name> transition" or "list transitions", handled here and not
  *   sent to the model. An unknown transition goes to the model, with a note
  *   asking it to add the transition to the helper and set it.
@@ -40,9 +40,14 @@ type Runtime = {
   current: string | null
   lastSize: string | null
   cycle: { cancel: () => void } | null
+  // What is cycling, kept in the data folder too, so a reload (an option
+  // change, an edit of the mod) carries on where it was.
+  cycleSpec: CycleSpec | null
   // One helper run at a time, in order.
   queue: Promise<unknown>
 }
+
+type CycleSpec = { images: string[]; index: number; where: string }
 
 type Command =
   | { kind: 'path'; path: string }
@@ -51,6 +56,7 @@ type Command =
   | { kind: 'stop' }
   | { kind: 'transition'; name: string }
   | { kind: 'transitions' }
+  | { kind: 'interval'; seconds: number }
 
 export const register: Register = (on, options) => {
   const settings: Settings = {
@@ -65,7 +71,7 @@ export const register: Register = (on, options) => {
       typeof options.transition === 'string' && options.transition.trim() !== '' ? options.transition.trim() : 'fade',
   }
 
-  const st: Runtime = { settings, current: null, lastSize: null, cycle: null, queue: Promise.resolve() }
+  const st: Runtime = { settings, current: null, lastSize: null, cycle: null, cycleSpec: null, queue: Promise.resolve() }
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -73,6 +79,10 @@ export const register: Register = (on, options) => {
       // A reload or a new session brings back the last image shown; the
       // default only when there is none.
       const said = await run(st, $, ['refresh'])
+      const saved = await loadCycle($)
+      if (saved !== null) {
+        startCycle(st, $, saved)
+      }
       if (said.startsWith('showing ')) {
         st.current = said.slice('showing '.length)
         return
@@ -87,7 +97,7 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
-    stopCycle(st)
+    stopCycle(st, $)
     await run(st, $, ['clear']).catch(() => undefined)
     return next(e)
   })
@@ -117,19 +127,19 @@ export const register: Register = (on, options) => {
     switch (command.kind) {
       case 'stop': {
         const wasCycling = st.cycle !== null
-        stopCycle(st)
+        stopCycle(st, $)
         return { drop: wasCycling ? 'Stopped cycling backgrounds.' : 'Backgrounds were not cycling.' }
       }
 
       case 'path': {
-        stopCycle(st)
+        stopCycle(st, $)
         const image = command.path
         void show(st, $, image, settings.fade).catch(error => report($, error))
         return { drop: `Changing the background to ${image}` }
       }
 
       case 'random': {
-        stopCycle(st)
+        stopCycle(st, $)
         const images = await listImages($, settings)
         const choices = images.filter(image => image !== st.current)
         const image = choices[Math.floor(Math.random() * choices.length)]
@@ -141,7 +151,7 @@ export const register: Register = (on, options) => {
       }
 
       case 'cycle': {
-        stopCycle(st)
+        stopCycle(st, $)
         const images =
           command.folder === null
             ? (await listImages($, settings)).slice(0, settings.cycleCount)
@@ -150,19 +160,25 @@ export const register: Register = (on, options) => {
         if (images.length < 2) {
           return { drop: `Need at least two images in ${where} to cycle` }
         }
-        let index = Math.max(0, images.indexOf(st.current ?? ''))
+        const index = Math.max(0, images.indexOf(st.current ?? ''))
         if (st.current !== images[index]) {
           void show(st, $, images[index]!, settings.fade).catch(error => report($, error))
         }
-        st.cycle = $.clock.every(settings.interval * 1000, () => {
-          index = (index + 1) % images.length
-          void show(st, $, images[index]!, settings.fade).catch(error => {
-            stopCycle(st)
-            report($, error)
-          })
-        })
+        startCycle(st, $, { images, index, where })
         return {
           drop: `Cycling ${images.length} backgrounds${command.recursive ? ' (recursively)' : ''} from ${where} every ${settings.interval}s, ${settings.transition} transition (${settings.fade}s). Say "stop cycling" to stop.`,
+        }
+      }
+
+      case 'interval': {
+        settings.interval = command.seconds
+        if (st.cycleSpec !== null) {
+          startCycle(st, $, st.cycleSpec)
+        }
+        // Saving the option reloads the mod; the cycle carries on from its saved place.
+        const saved = await saveOption($, 'interval', command.seconds)
+        return {
+          drop: `Background cycle interval set to ${command.seconds}s${st.cycleSpec === null ? ' (for the next "cycle backgrounds")' : ''}${saved ? '' : ' (for this session; could not save it)'}.`,
         }
       }
 
@@ -179,7 +195,7 @@ export const register: Register = (on, options) => {
           return next({ ...e, context: [...(e.context ?? []), newTransitionContext(command.name, names)] })
         }
         settings.transition = name
-        const saved = await saveTransition($, name)
+        const saved = await saveOption($, 'transition', name)
         return { drop: `Background transition set to ${name}${saved ? '' : ' (for this session; could not save it)'}.` }
       }
     }
@@ -240,14 +256,14 @@ function report($: Dollar, error: unknown): void {
   $.ui.log(`${PLUGIN}: ${message}`, { to: 'debug' })
 }
 
-/** Saves the transition as the mod's `transition` option, so it stays. */
-async function saveTransition($: Dollar, name: string): Promise<boolean> {
+/** Saves one of the mod's options, as the config menu would, so it stays. */
+async function saveOption($: Dollar, field: string, value: string | number): Promise<boolean> {
   const rows = await $.config.list()
-  const row = rows.find(r => /^kitty-mod(?:@[^.]+)?\.transition$/.test(r.key))
+  const row = rows.find(r => r.key.startsWith(PLUGIN) && r.key.endsWith(`.${field}`))
   if (row === undefined) {
     return false
   }
-  const result = await $.config.set({ key: row.key, value: name })
+  const result = await $.config.set({ key: row.key, value })
   return !('deny' in result && result.deny !== undefined)
 }
 
@@ -265,9 +281,54 @@ function lines(text: string): string[] {
   return text.split('\n').map(line => line.trim()).filter(line => line !== '')
 }
 
-function stopCycle(st: Runtime): void {
+function startCycle(st: Runtime, $: Dollar, spec: CycleSpec): void {
+  st.cycle?.cancel()
+  st.cycleSpec = spec
+  void saveCycle($, spec)
+  st.cycle = $.clock.every(st.settings.interval * 1000, () => {
+    const current = st.cycleSpec
+    if (current === null) {
+      return
+    }
+    current.index = (current.index + 1) % current.images.length
+    void saveCycle($, current)
+    void show(st, $, current.images[current.index]!, st.settings.fade).catch(error => {
+      stopCycle(st, $)
+      report($, error)
+    })
+  })
+}
+
+function stopCycle(st: Runtime, $: Dollar): void {
   st.cycle?.cancel()
   st.cycle = null
+  if (st.cycleSpec !== null) {
+    st.cycleSpec = null
+    void saveCycle($, null)
+  }
+}
+
+async function cycleFile($: Dollar): Promise<string> {
+  const env = await $.process.hookEnv()
+  return `${env.CLAUDE_PLUGIN_DATA ?? `${$.plugin.root}/.cache`}/kitty/cycle.json`
+}
+
+async function saveCycle($: Dollar, spec: CycleSpec | null): Promise<void> {
+  const path = await cycleFile($)
+  if (spec === null) {
+    await $.fs.remove(path).catch(() => undefined)
+  } else {
+    await $.fs.write(path, JSON.stringify(spec))
+  }
+}
+
+async function loadCycle($: Dollar): Promise<CycleSpec | null> {
+  try {
+    const spec = JSON.parse(await $.fs.read(await cycleFile($))) as CycleSpec
+    return Array.isArray(spec.images) && spec.images.length >= 2 && typeof spec.index === 'number' ? spec : null
+  } catch {
+    return null
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -280,6 +341,15 @@ function parseCommand(text: string): Command | null {
 
   if (/^stop\s+(?:the\s+)?cycl(?:e|ing)(?:\s+(?:the\s+)?(?:backgrounds?|wallpapers?))?$/i.test(line)) {
     return { kind: 'stop' }
+  }
+
+  // "cycle every 15 seconds", "slow down the cycling, switch every 15 seconds",
+  // "set the cycle interval to 15"
+  const interval =
+    /\bcycl\w*\b.*?\bevery\s+(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?)\b/i.exec(line) ??
+    /^(?:set\s+|change\s+)?(?:the\s+)?(?:cycle\s+|cycling\s+|background\s+)?interval\s+(?:to\s+)?(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?)?$/i.exec(line)
+  if (interval !== null) {
+    return { kind: 'interval', seconds: Math.min(3600, Math.max(1, Number(interval[1]))) }
   }
 
   const cycle =

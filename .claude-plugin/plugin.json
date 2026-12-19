@@ -1,6 +1,6 @@
 {
   "name": "kitty-mod",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a full-resolution background image, drawn with the kitty graphics protocol, with cross-fades.",
   "license": "MIT",
   "userConfig": {
@@ -31,8 +31,8 @@
     "interval": {
       "type": "number",
       "title": "Cycle interval (seconds)",
-      "description": "How often 'cycle backgrounds' moves to the next image.",
-      "default": 5
+      "description": "How often 'cycle backgrounds' moves to the next image. Also set by saying 'cycle every <n> seconds'.",
+      "default": 15
     },
     "cycleCount": {
       "type": "number",

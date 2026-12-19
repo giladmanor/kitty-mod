@@ -1,4 +1,4 @@
-# Local test images: not licensed for redistribution
+# Local test image in the repo root: not licensed for redistribution
 wp12199523-3492673823.jpg
 /*.jpg
 /*.jpeg
@@ -15,5 +15,3 @@ wp12199523-3492673823.jpg
 *~
 *.log
 
-# Local background images: never committed
-background-images/

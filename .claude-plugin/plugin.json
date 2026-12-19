@@ -1,6 +1,6 @@
 {
   "name": "kitty-mod",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a full-resolution background image, drawn with the kitty graphics protocol, with cross-fades.",
   "license": "MIT",
   "userConfig": {
@@ -37,8 +37,14 @@
     "cycleCount": {
       "type": "number",
       "title": "Images to cycle",
-      "description": "How many images, from the start of the images folder, 'cycle backgrounds' goes through.",
+      "description": "How many images, from the start of the images folder, a plain 'cycle backgrounds' goes through. 'cycle backgrounds <folder>' uses all of that folder's images.",
       "default": 3
+    },
+    "transition": {
+      "type": "string",
+      "title": "Transition",
+      "description": "How one background turns into the next: fade (default), none, or any name from 'list transitions' (ffmpeg xfade transitions, plus custom ones in scripts/kitty_bg.py).",
+      "default": "fade"
     }
   }
 }

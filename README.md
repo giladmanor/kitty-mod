@@ -7,12 +7,16 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
 ## Features
 
 - **Background image** (available now): a full-resolution picture behind the chat, drawn with the kitty graphics protocol under the text, cropped to fill the window and dimmed so text stays readable. It stays fixed while the conversation scrolls, and is re-sent when the window is resized.
-- **Change it by asking** (available now): type one of these at the prompt. The mod handles it; it is not sent to the model.
+- **Change it by asking** (available now): type one of these at the prompt. The mod handles it itself; it is not sent to the model.
   - `change background to <image path>` or `change wallpaper to <image path>`
-  - `change the background image to a random image from the background-images/`
-  - `cycle backgrounds`: goes through the first 3 images of the images folder, one every 5 seconds
+  - `change the background image to a random choice from background-images/`
+  - `cycle backgrounds`: the first 3 images of the images folder, one every 5 seconds
+  - `cycle backgrounds <folder>`: every image in that folder; add `recursively` to include its subfolders
   - `stop cycling`
-- **Cross-fades** (available now): each change fades the new image in over the old one (1.5 s by default).
+- **Transitions** (available now): each change blends the new image in over the old one, a 1.5 s fade by default.
+  - `use the <name> transition` or `set transition to <name>` saves the choice in the mod's `transition` option
+  - `list transitions` shows them all: `none`, `fade`, `fadeblack`, `fadewhite`, `dissolve`, `pixelize`, `radial`, `circleopen`, `wipeleft`, `slideleft`, `smoothleft`, `zoomin` and the rest of ffmpeg's `xfade` transitions
+  - Ask for one the mod does not have yet and the request goes to Claude, which adds it to the mod (`CUSTOM` in `scripts/kitty_bg.py`) and sets it. After that the mod handles it alone.
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
 - **Pointer UI** (planned): clicks and mouse movement over an image, with sub-cell positions.
@@ -61,15 +65,16 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | `brightness` | `35` | Background brightness, 0 to 100. Lower keeps text easier to read. |
 | `fade` | `1.5` | Cross-fade duration in seconds; `0` switches at once. |
 | `interval` | `5` | Seconds between images while cycling. |
-| `cycleCount` | `3` | How many images, from the start of the folder (by name), cycling goes through. |
+| `cycleCount` | `3` | How many images, from the start of the folder (by name), a plain `cycle backgrounds` goes through. `cycle backgrounds <folder>` uses all of that folder's images. |
+| `transition` | `fade` | How one image turns into the next: `none`, `fade`, or any name from `list transitions`. |
 
-No images ship with the mod: put your own in `background-images/` (it is git-ignored), or point `image`/`folder` elsewhere.
+The repository's `background-images/` folder holds sample photos; point `image`/`folder` at your own.
 
 ## How it works
 
 Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre and dims it, then stores the result as raw RGB. It places that at the top-left cell, scaled to the whole window, at `z=-1`, which draws it under the text. Each placement is one write: save the cursor, place, restore the cursor.
 
-A cross-fade is a run of frames blended by `ffmpeg`'s `xfade` filter (about 0.15 s to make 23 frames at 1600×1200), sent at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
+A transition is a run of frames made by `ffmpeg`'s `xfade` filter (about 0.15 s to make 23 frames at 1600×1200), sent at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 
 The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the starting image when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the image when the session ends.
 

@@ -8,9 +8,11 @@ save the cursor, move to the top-left cell, place the image under the text
 (z=-1), restore the cursor.
 
 Usage:
-  kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--fade 1.5] [--fps 15]
+  kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--fade 1.5] [--transition fade] [--fps 15]
   kitty_bg.py --pid PID --cache DIR refresh      # re-send the current image (after a resize)
   kitty_bg.py --pid PID --cache DIR clear
+  kitty_bg.py transitions                        # the transition names, one per line
+  kitty_bg.py list DIR [--recursive]             # the images in DIR, one absolute path per line
 
 Needs ffmpeg. Prints one line: what it did, or the error (exit status 1).
 """
@@ -28,6 +30,23 @@ import subprocess
 import sys
 import termios
 import time
+
+# Transitions: ffmpeg xfade's built-in ones, plus CUSTOM ones defined as an
+# xfade `custom` expression (see `ffmpeg -h filter=xfade`: A and B are the two
+# images' pixel values, P the progress from 1 down to 0, X/Y/W/H the position
+# and size). To add a transition, add an entry to CUSTOM.
+BUILTIN = (
+    'fade fadeblack fadewhite fadegrays fadefast fadeslow dissolve pixelize radial distance '
+    'wipeleft wiperight wipeup wipedown wipetl wipetr wipebl wipebr '
+    'slideleft slideright slideup slidedown smoothleft smoothright smoothup smoothdown '
+    'circlecrop rectcrop circleopen circleclose vertopen vertclose horzopen horzclose '
+    'diagtl diagtr diagbl diagbr hlslice hrslice vuslice vdslice hblur squeezeh squeezev zoomin '
+    'hlwind hrwind vuwind vdwind coverleft coverright coverup coverdown '
+    'revealleft revealright revealup revealdown'
+).split()
+CUSTOM = {}
+TRANSITIONS = ['none', *BUILTIN, *CUSTOM]
+IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '.tiff')
 
 IDS = (4242, 4243)  # two image ids, swapped on every frame so a new frame lands before the old one goes
 MAX_WIDTH = 1920
@@ -101,7 +120,7 @@ def run_ffmpeg(args):
         fail(f'ffmpeg failed: {done.stderr.strip().splitlines()[-1] if done.stderr.strip() else done.returncode}')
 
 
-def fade_frames(cache, from_raw, to_raw, width, height, seconds, fps):
+def fade_frames(cache, from_raw, to_raw, width, height, seconds, fps, transition):
     """Blend from_raw into to_raw: one raw RGB file per frame, oldest first."""
     folder = os.path.join(cache, f'fade-{os.getpid()}')
     os.makedirs(folder, exist_ok=True)
@@ -110,11 +129,30 @@ def fade_frames(cache, from_raw, to_raw, width, height, seconds, fps):
     run_ffmpeg([
         '-stream_loop', '-1', *raw, '-i', from_raw,
         '-stream_loop', '-1', *raw, '-i', to_raw,
-        '-filter_complex', f'[0:v][1:v]xfade=transition=fade:duration={seconds}:offset=0,format=rgb24',
+        '-filter_complex', f'[0:v][1:v]xfade={xfade_args(transition)}:duration={seconds}:offset=0,format=rgb24',
         '-frames:v', str(count), '-f', 'image2', '-c:v', 'rawvideo', '-pix_fmt', 'rgb24',
         os.path.join(folder, 'f%04d.rgb'),
     ])
     return folder, sorted(glob.glob(os.path.join(folder, 'f*.rgb')))
+
+
+def xfade_args(transition):
+    if transition in CUSTOM:
+        return f"transition=custom:expr='{CUSTOM[transition]}'"
+    return f'transition={transition}'
+
+
+def list_images(folder, recursive):
+    folder = os.path.abspath(os.path.expanduser(folder))
+    if not os.path.isdir(folder):
+        fail(f'no such folder: {folder}')
+    found = []
+    for root, dirs, files in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.'))
+        found += [os.path.join(root, f) for f in sorted(files) if f.lower().endswith(IMAGE_EXTENSIONS)]
+        if not recursive:
+            break
+    return found
 
 
 def prune(cache, keep):
@@ -142,6 +180,18 @@ def save_state(cache, state):
 
 
 def main():
+    if sys.argv[1:2] == ['transitions']:
+        print('\n'.join(TRANSITIONS))
+        return
+    if sys.argv[1:2] == ['list']:
+        lister = argparse.ArgumentParser()
+        lister.add_argument('command')
+        lister.add_argument('folder')
+        lister.add_argument('--recursive', action='store_true')
+        options = lister.parse_args()
+        print('\n'.join(list_images(options.folder, options.recursive)))
+        return
+
     parser = argparse.ArgumentParser()
     parser.add_argument('--pid', required=True, type=int)
     parser.add_argument('--cache', required=True)
@@ -151,6 +201,7 @@ def main():
     show.add_argument('--brightness', type=float, default=35)
     show.add_argument('--fade', type=float, default=0)
     show.add_argument('--fps', type=float, default=15)
+    show.add_argument('--transition', default='fade')
     sub.add_parser('refresh')
     sub.add_parser('clear')
     args = parser.parse_args()
@@ -174,6 +225,10 @@ def main():
     else:
         image = os.path.abspath(os.path.expanduser(args.image))
         brightness, fade = args.brightness, args.fade
+        if args.transition not in TRANSITIONS:
+            fail(f'unknown transition: {args.transition}')
+        if args.transition == 'none':
+            fade = 0
         if not os.path.isfile(image):
             fail(f'no such image: {image}')
 
@@ -187,7 +242,7 @@ def main():
     next_id = IDS[1] if current_id == IDS[0] else IDS[0]
 
     if fade > 0 and from_raw and same_size and os.path.exists(from_raw) and from_raw != to_raw:
-        folder, frames = fade_frames(args.cache, from_raw, to_raw, width, height, fade, args.fps)
+        folder, frames = fade_frames(args.cache, from_raw, to_raw, width, height, fade, args.fps, args.transition)
         interval = fade / len(frames)
         start = time.monotonic()
         previous = current_id

@@ -14,7 +14,10 @@ import type { EngineInterface, Register } from 'claude-code'
  * - on a resize (seen through the fullscreen `Underlay` layer), the same image again;
  * - on a prompt such as "change background to ~/pics/sea.jpg", "change wallpaper
  *   to <path>", "change the background image to a random image",
- *   "cycle backgrounds" or "stop cycling", handled here and not sent to the model.
+ *   "cycle backgrounds [<folder>] [recursively]", "stop cycling",
+ *   "use the <name> transition" or "list transitions", handled here and not
+ *   sent to the model. An unknown transition goes to the model, with a note
+ *   asking it to add the transition to the helper and set it.
  */
 
 const PLUGIN = 'kitty-mod'
@@ -29,6 +32,7 @@ type Settings = {
   fade: number
   interval: number
   cycleCount: number
+  transition: string
 }
 
 type Runtime = {
@@ -43,8 +47,10 @@ type Runtime = {
 type Command =
   | { kind: 'path'; path: string }
   | { kind: 'random' }
-  | { kind: 'cycle' }
+  | { kind: 'cycle'; folder: string | null; recursive: boolean }
   | { kind: 'stop' }
+  | { kind: 'transition'; name: string }
+  | { kind: 'transitions' }
 
 export const register: Register = (on, options) => {
   const settings: Settings = {
@@ -55,6 +61,8 @@ export const register: Register = (on, options) => {
     fade: clamp(Number(options.fade ?? 1.5), 0, 10),
     interval: clamp(Number(options.interval ?? 5), 1, 3600),
     cycleCount: Math.round(clamp(Number(options.cycleCount ?? 3), 2, 100)),
+    transition:
+      typeof options.transition === 'string' && options.transition.trim() !== '' ? options.transition.trim() : 'fade',
   }
 
   const st: Runtime = { settings, current: null, lastSize: null, cycle: null, queue: Promise.resolve() }
@@ -127,9 +135,13 @@ export const register: Register = (on, options) => {
 
       case 'cycle': {
         stopCycle(st)
-        const images = (await listImages($, settings)).slice(0, settings.cycleCount)
+        const images =
+          command.folder === null
+            ? (await listImages($, settings)).slice(0, settings.cycleCount)
+            : lines(await tool($, ['list', command.folder, ...(command.recursive ? ['--recursive'] : [])]))
+        const where = command.folder ?? folderPath($, settings)
         if (images.length < 2) {
-          return { drop: `Need at least two images in ${folderPath($, settings)} to cycle` }
+          return { drop: `Need at least two images in ${where} to cycle` }
         }
         let index = Math.max(0, images.indexOf(st.current ?? ''))
         if (st.current !== images[index]) {
@@ -143,8 +155,25 @@ export const register: Register = (on, options) => {
           })
         })
         return {
-          drop: `Cycling ${images.length} backgrounds every ${settings.interval}s with a ${settings.fade}s fade. Say "stop cycling" to stop.`,
+          drop: `Cycling ${images.length} backgrounds${command.recursive ? ' (recursively)' : ''} from ${where} every ${settings.interval}s, ${settings.transition} transition (${settings.fade}s). Say "stop cycling" to stop.`,
         }
+      }
+
+      case 'transitions': {
+        const names = lines(await tool($, ['transitions']))
+        return { drop: `Transitions (now: ${settings.transition}): ${names.join(', ')}` }
+      }
+
+      case 'transition': {
+        const names = lines(await tool($, ['transitions']))
+        const name = names.find(known => known === command.name)
+        if (name === undefined) {
+          // Not built yet: let the model add it to the mod, then set it.
+          return next({ ...e, context: [...(e.context ?? []), newTransitionContext(command.name, names)] })
+        }
+        settings.transition = name
+        const saved = await saveTransition($, name)
+        return { drop: `Background transition set to ${name}${saved ? '' : ' (for this session; could not save it)'}.` }
       }
     }
   })
@@ -153,6 +182,7 @@ export const register: Register = (on, options) => {
 // ---------------------------------------------------------------------------
 // Running the helper.
 
+/** Runs the helper on the terminal: `show`, `refresh`, `clear`. */
 async function helper($: Dollar, args: string[]): Promise<string> {
   const env = await $.process.hookEnv()
   const pid = env.CLAUDE_PID
@@ -160,8 +190,13 @@ async function helper($: Dollar, args: string[]): Promise<string> {
     throw new Error('CLAUDE_PID is not set')
   }
   const cache = `${env.CLAUDE_PLUGIN_DATA ?? `${$.plugin.root}/.cache`}/kitty`
+  return tool($, ['--pid', pid, '--cache', cache, ...args])
+}
+
+/** Runs the helper as is: `transitions`, `list DIR [--recursive]` too. */
+async function tool($: Dollar, args: string[]): Promise<string> {
   const { exitCode, stdout, stderr } = await $.process.run(
-    ['python3', `${$.plugin.root}/scripts/kitty_bg.py`, '--pid', pid, '--cache', cache, ...args],
+    ['python3', `${$.plugin.root}/scripts/kitty_bg.py`, ...args],
     { timeoutMs: 60_000 },
   )
   const said = stdout.trim() || stderr.trim().split('\n').at(-1) || `exit ${exitCode}`
@@ -178,7 +213,16 @@ function run(st: Runtime, $: Dollar, args: string[]): Promise<string> {
 }
 
 async function show(st: Runtime, $: Dollar, image: string, fade: number): Promise<string> {
-  const said = await run(st, $, ['show', image, '--brightness', String(st.settings.brightness), '--fade', String(fade)])
+  const said = await run(st, $, [
+    'show',
+    image,
+    '--brightness',
+    String(st.settings.brightness),
+    '--fade',
+    String(fade),
+    '--transition',
+    st.settings.transition,
+  ])
   st.current = image
   return said
 }
@@ -187,6 +231,31 @@ function report($: Dollar, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error)
   $.ui.toast(`${PLUGIN}: ${message}`)
   $.ui.log(`${PLUGIN}: ${message}`, { to: 'debug' })
+}
+
+/** Saves the transition as the mod's `transition` option, so it stays. */
+async function saveTransition($: Dollar, name: string): Promise<boolean> {
+  const rows = await $.config.list()
+  const row = rows.find(r => /^kitty-mod(?:@[^.]+)?\.transition$/.test(r.key))
+  if (row === undefined) {
+    return false
+  }
+  const result = await $.config.set({ key: row.key, value: name })
+  return !('deny' in result && result.deny !== undefined)
+}
+
+function newTransitionContext(name: string, known: string[]): string {
+  return [
+    `kitty-mod: the person asked for a background transition named "${name}", which the mod does not have yet.`,
+    `Known transitions: ${known.join(', ')}.`,
+    'If one of those is what they mean, say so. Otherwise add it to the mod: define it in scripts/kitty_bg.py',
+    "(an entry in CUSTOM, an ffmpeg xfade custom expression), keep README.md's transition list up to date,",
+    `then set it as the mod's \`transition\` option, so next time "use the ${name} transition" is handled by the mod alone.`,
+  ].join(' ')
+}
+
+function lines(text: string): string[] {
+  return text.split('\n').map(line => line.trim()).filter(line => line !== '')
 }
 
 function stopCycle(st: Runtime): void {
@@ -205,8 +274,29 @@ function parseCommand(text: string): Command | null {
   if (/^stop\s+(?:the\s+)?cycl(?:e|ing)(?:\s+(?:the\s+)?(?:backgrounds?|wallpapers?))?$/i.test(line)) {
     return { kind: 'stop' }
   }
-  if (/^(?:start\s+)?cycl(?:e|ing)\s+(?:the\s+)?(?:backgrounds?|wallpapers?)(?:\s+images?)?$/i.test(line)) {
-    return { kind: 'cycle' }
+
+  const cycle =
+    /^(?:start\s+)?cycl(?:e|ing)\s+(?:through\s+)?(?:the\s+)?(?:backgrounds?|wallpapers?)(?:\s+images?)?(?:\s+(.*))?$/i.exec(line)
+  if (cycle !== null) {
+    let rest = (cycle[1] ?? '').trim()
+    const recursive = /\brecursive(?:ly)?\b/i.test(rest)
+    rest = rest
+      .replace(/,?\s*\brecursive(?:ly)?\b\s*/i, ' ')
+      .trim()
+      .replace(/^(?:in|from|of|under)\s+/i, '')
+      .replace(/^(?:the\s+)?(?:folder|directory|dir)\s+/i, '')
+    const folder = unquote(rest)
+    return { kind: 'cycle', folder: folder === '' ? null : folder, recursive }
+  }
+
+  if (/^(?:list|show)\s+(?:the\s+)?(?:background\s+)?transitions$|^what\s+transitions\b/i.test(line)) {
+    return { kind: 'transitions' }
+  }
+  const transition =
+    /^(?:use|set|change|switch)\s+(?:the\s+)?(?:background\s+)?transition\s+(?:to\s+)?(.+)$/i.exec(line) ??
+    /^use\s+(?:a\s+|an\s+|the\s+)?(.+?)\s+transition$/i.exec(line)
+  if (transition !== null) {
+    return { kind: 'transition', name: transition[1]!.toLowerCase().replace(/[\s_-]+/g, '') }
   }
 
   const change = new RegExp(
@@ -217,13 +307,17 @@ function parseCommand(text: string): Command | null {
     return null
   }
   const target = change[1]!.trim()
-  if (/^(?:a\s+)?random(?:\s+(?:image|picture|one))?(?:\s+from\s+.*)?$/i.test(target)) {
+  if (/^(?:a\s+)?random(?:\s+(?:image|picture|one|choice))?(?:\s+from\s+.*)?$/i.test(target)) {
     return { kind: 'random' }
   }
-  const path = target.replace(/^["'`](.*)["'`]$/, '$1')
+  const path = unquote(target)
   // Only something that looks like a file: otherwise it is a request for the model.
   const looksLikePath = path.includes('/') || path.startsWith('~') || isImage(path)
   return looksLikePath ? { kind: 'path', path } : null
+}
+
+function unquote(text: string): string {
+  return text.replace(/^["'`](.*)["'`]$/, '$1')
 }
 
 function folderPath($: Dollar, settings: Settings): string {

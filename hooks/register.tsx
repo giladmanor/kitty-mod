@@ -28,7 +28,7 @@ const PALETTE_SIZES = [128, 96, 64, 48, 32]
 const PALETTE_SAMPLE = 6000
 const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '.tiff']
 
-type Mode = 'quadrant' | 'half'
+type Mode = 'quadrant' | 'half' | 'braille'
 
 type Pixels = { width: number; height: number; rgb: Uint8Array }
 
@@ -44,7 +44,8 @@ export const register: Register = (on, options) => {
 
   const brightness = clamp(Number(options.brightness ?? 35), 0, 100) / 100
   const configured = typeof options.image === 'string' ? options.image.trim() : ''
-  const mode: Mode = options.resolution === 'half' ? 'half' : 'quadrant'
+  const mode: Mode =
+    options.resolution === 'half' || options.resolution === 'braille' ? options.resolution : 'quadrant'
 
   on('ui.render', { component: 'Underlay' }, async ($, e, next) => {
     if (e.surface !== 'terminal' || (e.plugin !== undefined && e.plugin !== PLUGIN)) {
@@ -188,9 +189,10 @@ function parseBmp(bytes: Uint8Array): Pixels {
 // Drawing: cover-crop to the window, average, dim, quantize, pack the cells.
 
 function buildCells(image: Pixels, columns: number, rows: number, brightness: number, mode: Mode): string {
-  const across = mode === 'quadrant' ? 2 : 1
+  const across = mode === 'half' ? 1 : 2
+  const down = mode === 'braille' ? 4 : 2
   const gridW = columns * across
-  const gridH = rows * 2
+  const gridH = rows * down
   // A cell is about twice as tall as it is wide: the window's true aspect.
   const target = coverCrop(image, gridW, gridH, columns / (rows * 2), brightness)
 
@@ -208,7 +210,9 @@ function buildCells(image: Pixels, columns: number, rows: number, brightness: nu
         const cell =
           mode === 'quadrant'
             ? quadrantCell(target, gridW, col * 2, row * 2)
-            : halfCell(target, gridW, col, row * 2)
+            : mode === 'braille'
+              ? brailleCell(target, gridW, col * 2, row * 4)
+              : halfCell(target, gridW, col, row * 2)
         const fg = paletteIndex(palette, nearest, cell.fg)
         const bg = paletteIndex(palette, nearest, cell.bg)
         const at = (row * columns + col) * 3
@@ -284,6 +288,78 @@ function quadrantCell(rgb: Uint8Array, gridW: number, x: number, y: number): Cel
     return { glyph: QUADRANTS[~bestMask & 15]!, fg: bestBg, bg: bestFg }
   }
   return { glyph: QUADRANTS[bestMask]!, fg: bestFg, bg: bestBg }
+}
+
+// Braille dot bits by position in the 2x4 cell, row-major.
+const BRAILLE_BITS = [0x01, 0x08, 0x02, 0x10, 0x04, 0x20, 0x40, 0x80]
+
+/**
+ * One cell from a 2x4 block as a braille glyph: the pixels are split by
+ * brightness into the two groups that differ least within themselves; the
+ * brighter group becomes the dots, the darker the cell's background.
+ */
+function brailleCell(rgb: Uint8Array, gridW: number, x: number, y: number): Cell {
+  const px: number[] = []
+  for (let dy = 0; dy < 4; dy++) {
+    for (let dx = 0; dx < 2; dx++) {
+      px.push(pixelAt(rgb, gridW, x + dx, y + dy))
+    }
+  }
+  const order = [0, 1, 2, 3, 4, 5, 6, 7].sort((a, b) => luma(px[a]!) - luma(px[b]!))
+
+  let bestSplit = 0
+  let bestError = Infinity
+  let bestDark = 0
+  let bestLight = 0
+  for (let split = 1; split < 8; split++) {
+    let darkMask = 0
+    for (let i = 0; i < split; i++) darkMask |= 1 << order[i]!
+    const dark = meanOfN(px, darkMask)
+    const light = meanOfN(px, ~darkMask & 0xff)
+    let error = 0
+    for (let i = 0; i < 8; i++) {
+      error += distance(px[i]!, (darkMask >> i) & 1 ? dark : light)
+    }
+    if (error < bestError) {
+      bestError = error
+      bestSplit = split
+      bestDark = dark
+      bestLight = light
+    }
+  }
+
+  if (distance(bestDark, bestLight) < BRAILLE_FLAT) {
+    return { glyph: SPACE, fg: meanOfN(px, 0xff), bg: meanOfN(px, 0xff) }
+  }
+
+  let glyph = 0x2800
+  for (let i = bestSplit; i < 8; i++) glyph |= BRAILLE_BITS[order[i]!]!
+  return { glyph, fg: bestLight, bg: bestDark }
+}
+
+// Below this colour distance a cell's two groups read as one: draw it flat.
+const BRAILLE_FLAT = 120
+
+function luma(c: number): number {
+  return 2 * ((c >> 16) & 0xff) + 5 * ((c >> 8) & 0xff) + ((c & 0xff))
+}
+
+function meanOfN(px: number[], mask: number): number {
+  let r = 0
+  let g = 0
+  let b = 0
+  let n = 0
+  for (let i = 0; i < px.length; i++) {
+    if ((mask >> i) & 1) {
+      const c = px[i]!
+      r += (c >> 16) & 0xff
+      g += (c >> 8) & 0xff
+      b += c & 0xff
+      n++
+    }
+  }
+  if (n === 0) return 0
+  return (Math.round(r / n) << 16) | (Math.round(g / n) << 8) | Math.round(b / n)
 }
 
 function pixelAt(rgb: Uint8Array, gridW: number, x: number, y: number): number {

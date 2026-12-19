@@ -19,10 +19,11 @@
     "resolution": {
       "type": "string",
       "title": "Resolution",
-      "description": "quadrant: 2x2 pixels per text cell (sharper). half: 1x2 pixels per cell (smoother colour, fewer glyphs).",
+      "description": "quadrant: 2x2 pixels per text cell (sharpest solid). half: 1x2 pixels per cell. braille: 2x4 dots per cell (finer detail, dotted look).",
       "options": [
         "quadrant",
-        "half"
+        "half",
+        "braille"
       ],
       "default": "quadrant"
     }

@@ -52,7 +52,7 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | --- | --- | --- |
 | `image` | empty | Path to the background image, absolute or relative to the mod's folder. Empty uses the first `.jpg`/`.png` in the mod's folder. |
 | `brightness` | `35` | Watermark brightness, 0 to 100. Lower keeps text easier to read. |
-| `resolution` | `quadrant` | `quadrant`: 2×2 pixels per text cell (sharper). `half`: 1×2 pixels per cell. |
+| `resolution` | `quadrant` | `quadrant`: 2×2 pixels per text cell (sharpest solid). `half`: 1×2 pixels per cell. `braille`: 2×4 dots per cell (finer detail, dotted texture). |
 
 No image ships with the mod: set `image`, or drop your own picture into the mod's folder.
 

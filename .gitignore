@@ -1,0 +1,16 @@
+# Local test images: not licensed for redistribution
+wp12199523-3492673823.jpg
+/*.jpg
+/*.jpeg
+/*.png
+/*.webp
+!docs/**
+
+# Engine-generated
+.claude-plugin/types/
+
+# OS / editor
+.DS_Store
+*.swp
+*~
+*.log

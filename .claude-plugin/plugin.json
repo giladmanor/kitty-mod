@@ -1,0 +1,20 @@
+{
+  "name": "kitty-mod",
+  "version": "0.1.0",
+  "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a fixed background watermark image.",
+  "license": "MIT",
+  "userConfig": {
+    "image": {
+      "type": "string",
+      "title": "Background image",
+      "description": "Path to the background image (absolute, or relative to the mod's folder). Empty: the first .jpg/.png found in the mod's folder.",
+      "default": ""
+    },
+    "brightness": {
+      "type": "number",
+      "title": "Background brightness",
+      "description": "How bright the watermark is, 0 to 100. Lower keeps text easier to read.",
+      "default": 35
+    }
+  }
+}

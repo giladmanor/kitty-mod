@@ -1,0 +1,5 @@
+{
+  "name": "kitty-mod",
+  "owner": { "name": "giladmanor" },
+  "plugins": [{ "name": "kitty-mod", "source": "./" }]
+}

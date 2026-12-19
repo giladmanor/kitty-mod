@@ -4,8 +4,8 @@ with the kitty graphics protocol, and cross-fades between images.
 
 Claude Code owns the terminal, so this helper writes to the terminal device of
 the Claude Code process (found from its pid) in single, self-contained writes:
-save the cursor, move to the top-left cell, place the image under the text
-(z=-1), restore the cursor.
+save the cursor, move to the top-left cell, place the image under the cells' backgrounds
+(Z_INDEX), restore the cursor.
 
 Usage:
   kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--fade 1.5] [--transition fade] [--fps 15]
@@ -47,6 +47,11 @@ BUILTIN = (
 CUSTOM = {}
 TRANSITIONS = ['none', *BUILTIN, *CUSTOM]
 IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '.tiff')
+
+# Layer: below INT32_MIN/2 draws under the cells' own background colours, so the
+# selection highlight and any coloured cell show over the image; plain cells
+# (the default background) stay see-through.
+Z_INDEX = -1073741825
 
 IDS = (4242, 4243)  # two image ids, swapped on every frame so a new frame lands before the old one goes
 MAX_WIDTH = 1920
@@ -90,7 +95,7 @@ def place(raw_path, width, height, cols, rows, image_id, delete_id=None):
     """One write: place a raw RGB file at the top-left cell, under the text; drop the old image."""
     payload = base64.b64encode(raw_path.encode()).decode()
     seq = '\x1b7\x1b[1;1H'
-    seq += f'\x1b_Ga=T,f=24,t=f,s={width},v={height},i={image_id},p=1,c={cols},r={rows},C=1,z=-1,q=2;{payload}\x1b\\'
+    seq += f'\x1b_Ga=T,f=24,t=f,s={width},v={height},i={image_id},p=1,c={cols},r={rows},C=1,z={Z_INDEX},q=2;{payload}\x1b\\'
     if delete_id is not None:
         seq += f'\x1b_Ga=d,d=I,i={delete_id},q=2\x1b\\'
     seq += '\x1b8'

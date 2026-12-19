@@ -6,7 +6,7 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
 
 ## Features
 
-- **Background image** (available now): a full-resolution picture behind the chat, drawn with the kitty graphics protocol under the text, cropped to fill the window and dimmed so text stays readable. It stays fixed while the conversation scrolls, and is re-sent when the window is resized.
+- **Background image** (available now): a full-resolution picture behind the chat, drawn with the kitty graphics protocol under the text and the cells' background colours (so text selection and coloured rows stay visible), cropped to fill the window and dimmed so text stays readable. It stays fixed while the conversation scrolls, and is re-sent when the window is resized.
 - **Change it by asking** (available now): type one of these at the prompt. The mod handles it itself; it is not sent to the model.
   - `change background to <image path>` or `change wallpaper to <image path>`
   - `change the background image to a random choice from background-images/`, or just `switch to another image` / `next background`
@@ -74,7 +74,7 @@ The repository's `background-images/` folder holds sample photos; point `image`/
 
 ## How it works
 
-Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre and dims it, then stores the result as raw RGB. It places that at the top-left cell, scaled to the whole window, at `z=-1`, which draws it under the text. Each placement is one write: save the cursor, place, restore the cursor.
+Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre and dims it, then stores the result as raw RGB. It places that at the top-left cell, scaled to the whole window, at a z-index below −1,073,741,824, which draws it under the cells' own background colours: plain cells show the image, while the selection highlight and coloured rows draw over it. Each placement is one write: save the cursor, place, restore the cursor.
 
 A transition is a run of frames made by `ffmpeg`'s `xfade` filter (about 0.15 s to make 23 frames at 1600×1200), sent at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 

@@ -11,7 +11,7 @@ A Claude Code mod (function-hooks plugin) for images, video and pointer UI in th
 - `.claude-plugin/types/` is written by the engine; never edit or commit it.
 
 ## Current features
-- Background image via the kitty protocol (`z=-1`, under text), cover-cropped + dimmed by ffmpeg into raw RGB cached in `CLAUDE_PLUGIN_DATA/kitty`.
+- Background image via the kitty protocol at `Z_INDEX = -1073741825` (under cell backgrounds, so the selection highlight shows; `z=-1` hid it), cover-cropped + dimmed by ffmpeg into raw RGB cached in `CLAUDE_PLUGIN_DATA/kitty`.
 - Cross-fade: ffmpeg `xfade` frames (raw RGB), 15 fps, image ids 4242/4243 alternate so each frame replaces the last without a gap.
 - Prompt commands in `prompt.submit` (answered with `{ drop }`, never reach the model): `change background|wallpaper to <path>` (only path-like targets: `/`, `~`, or an image extension), `... to a random image`, `cycle backgrounds [folder] [recursively]`, `stop cycling`, `use the <name> transition`, `list transitions`.
 - Transitions: the helper is the one list (`BUILTIN` xfade names + `CUSTOM` xfade expressions). A known name is saved with `$.config.set` on the `kitty-mod….transition` row. An unknown name is passed to the model with context asking it to add an entry to `CUSTOM` in `scripts/kitty_bg.py`, update README.md, and set the option. When asked for a new transition: add it to `CUSTOM` (an xfade `custom` expression, or extend `xfade_args` for multi-filter effects), test it with the helper, update README.md, commit.

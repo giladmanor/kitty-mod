@@ -27,6 +27,10 @@ A photo from `background-images/` behind a Claude Code session in Ghostty, at th
 
 ![kitty-mod background image behind a Claude Code session](docs/screenshots/background-books.jpg)
 
+Cycling through the whole `background-images/` folder with `cycle backgrounds background-images`. The last line, "Cycling 11 backgrounds from background-images every 5s, fade transition (1.5s)", is the mod's own answer, and a code diff stays readable over the photo.
+
+![kitty-mod cycling backgrounds behind a Claude Code diff](docs/screenshots/background-cycling.jpg)
+
 ## Installation
 
 At the prompt of a Claude Code terminal session:

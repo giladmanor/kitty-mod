@@ -296,6 +296,15 @@ function parseCommand(text: string): Command | null {
     return { kind: 'cycle', folder: folder === '' ? null : folder, recursive }
   }
 
+  // "switch to another image", "next background", "a different wallpaper please"
+  if (
+    /^(?:please\s+)?(?:(?:switch|change|go|move)\s+(?:it\s+)?to\s+)?(?:another|a\s+different|a\s+new|the\s+next|next)\s+(?:background\s+|wallpaper\s+)?(?:image|picture|photo|background|wallpaper)(?:\s+please)?$/i.test(
+      line,
+    )
+  ) {
+    return { kind: 'random' }
+  }
+
   if (/^(?:list|show)\s+(?:the\s+)?(?:background\s+)?transitions$|^what\s+transitions\b/i.test(line)) {
     return { kind: 'transitions' }
   }

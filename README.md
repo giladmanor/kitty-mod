@@ -9,7 +9,7 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
 - **Background image** (available now): a full-resolution picture behind the chat, drawn with the kitty graphics protocol under the text, cropped to fill the window and dimmed so text stays readable. It stays fixed while the conversation scrolls, and is re-sent when the window is resized.
 - **Change it by asking** (available now): type one of these at the prompt. The mod handles it itself; it is not sent to the model.
   - `change background to <image path>` or `change wallpaper to <image path>`
-  - `change the background image to a random choice from background-images/`
+  - `change the background image to a random choice from background-images/`, or just `switch to another image` / `next background`
   - `cycle backgrounds`: the first 3 images of the images folder, one every 5 seconds
   - `cycle backgrounds <folder>`: every image in that folder; add `recursively` to include its subfolders
   - `stop cycling`

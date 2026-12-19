@@ -1,31 +1,44 @@
 {
   "name": "kitty-mod",
-  "version": "0.1.0",
-  "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a fixed background watermark image.",
+  "version": "0.2.0",
+  "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a full-resolution background image, drawn with the kitty graphics protocol, with cross-fades.",
   "license": "MIT",
   "userConfig": {
     "image": {
       "type": "string",
       "title": "Background image",
-      "description": "Path to the background image (absolute, or relative to the mod's folder). Empty: the first .jpg/.png found in the mod's folder.",
+      "description": "Path to the starting background image (absolute, or relative to the mod's folder). Empty: the first image in the mod's folder, else the first in the images folder.",
       "default": ""
+    },
+    "folder": {
+      "type": "string",
+      "title": "Images folder",
+      "description": "Folder of background images for 'random' and 'cycle backgrounds' (absolute, or relative to the mod's folder).",
+      "default": "background-images"
     },
     "brightness": {
       "type": "number",
       "title": "Background brightness",
-      "description": "How bright the watermark is, 0 to 100. Lower keeps text easier to read.",
+      "description": "How bright the background is, 0 to 100. Lower keeps text easier to read.",
       "default": 35
     },
-    "resolution": {
-      "type": "string",
-      "title": "Resolution",
-      "description": "quadrant: 2x2 pixels per text cell (sharpest solid). half: 1x2 pixels per cell. braille: 2x4 dots per cell (finer detail, dotted look).",
-      "options": [
-        "quadrant",
-        "half",
-        "braille"
-      ],
-      "default": "quadrant"
+    "fade": {
+      "type": "number",
+      "title": "Fade duration (seconds)",
+      "description": "How long the cross-fade between two images takes. 0 switches at once.",
+      "default": 1.5
+    },
+    "interval": {
+      "type": "number",
+      "title": "Cycle interval (seconds)",
+      "description": "How often 'cycle backgrounds' moves to the next image.",
+      "default": 5
+    },
+    "cycleCount": {
+      "type": "number",
+      "title": "Images to cycle",
+      "description": "How many images, from the start of the images folder, 'cycle backgrounds' goes through.",
+      "default": 3
     }
   }
 }

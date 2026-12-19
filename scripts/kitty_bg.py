@@ -9,7 +9,7 @@ save the cursor, move to the top-left cell, place the image under the text
 
 Usage:
   kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--fade 1.5] [--transition fade] [--fps 15]
-  kitty_bg.py --pid PID --cache DIR refresh      # re-send the current image (after a resize)
+  kitty_bg.py --pid PID --cache DIR refresh      # re-send the last image shown (a resize, a reload, a new session)
   kitty_bg.py --pid PID --cache DIR clear
   kitty_bg.py transitions                        # the transition names, one per line
   kitty_bg.py list DIR [--recursive]             # the images in DIR, one absolute path per line
@@ -213,12 +213,13 @@ def main():
 
     if args.command == 'clear':
         write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in IDS))
-        save_state(args.cache, {})
+        # Keep which image it was, so the next session can bring it back.
+        save_state(args.cache, {k: state[k] for k in ('image', 'brightness') if k in state})
         print('cleared')
         return
 
     if args.command == 'refresh':
-        if not state.get('image'):
+        if not state.get('image') or not os.path.isfile(state['image']):
             print('nothing to refresh')
             return
         image, brightness, fade = state['image'], state['brightness'], 0

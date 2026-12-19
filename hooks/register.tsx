@@ -10,7 +10,7 @@ import type { EngineInterface, Register } from 'claude-code'
  * top-left cell, scaled to the window and under the text (z=-1). This module
  * decides what to show and when:
  *
- * - at the session's start, the default image;
+ * - at the session's start (and on a reload), the last image shown, else the default;
  * - on a resize (seen through the fullscreen `Underlay` layer), the same image again;
  * - on a prompt such as "change background to ~/pics/sea.jpg", "change wallpaper
  *   to <path>", "change the background image to a random image",
@@ -70,6 +70,13 @@ export const register: Register = (on, options) => {
   on('session.start', async ($, e, next) => {
     const started = await next(e)
     void (async () => {
+      // A reload or a new session brings back the last image shown; the
+      // default only when there is none.
+      const said = await run(st, $, ['refresh'])
+      if (said.startsWith('showing ')) {
+        st.current = said.slice('showing '.length)
+        return
+      }
       const image =
         settings.image !== '' ? resolvePath($.plugin.root, settings.image) : await defaultImage($, settings)
       if (image !== null) {

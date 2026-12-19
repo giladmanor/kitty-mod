@@ -76,7 +76,7 @@ Claude Code has no element that draws a real image under its text, so the mod ru
 
 A transition is a run of frames made by `ffmpeg`'s `xfade` filter (about 0.15 s to make 23 frames at 1600×1200), sent at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 
-The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the starting image when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the image when the session ends.
+The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the last image shown (else the starting image) when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the image when the session ends.
 
 ## License
 

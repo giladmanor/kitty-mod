@@ -52,12 +52,13 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | --- | --- | --- |
 | `image` | empty | Path to the background image, absolute or relative to the mod's folder. Empty uses the first `.jpg`/`.png` in the mod's folder. |
 | `brightness` | `35` | Watermark brightness, 0 to 100. Lower keeps text easier to read. |
+| `resolution` | `quadrant` | `quadrant`: 2×2 pixels per text cell (sharper). `half`: 1×2 pixels per cell. |
 
 No image ships with the mod: set `image`, or drop your own picture into the mod's folder.
 
 ## How it works
 
-The watermark is painted into Claude Code's `Underlay` layer, which lies under the fullscreen interface, is the size of the window and does not move when the chat scrolls. The image is decoded once by a host tool into a BMP, then cover-cropped to the window (twice as many pixel rows as text rows), dimmed, reduced to a 32-colour palette, and drawn as upper-half-block cells (`▀`, top pixel as foreground, bottom pixel as background). It is redrawn when the window is resized. Claude Code's own text always wins: a cell holding text, a border or a fill shows the interface, not the picture.
+The watermark is painted into Claude Code's `Underlay` layer, which lies under the fullscreen interface, is the size of the window and does not move when the chat scrolls. The image is decoded once by a host tool into a BMP, then cover-cropped to the window, dimmed, and drawn as block-glyph cells. In the default `quadrant` resolution each text cell holds 2×2 pixels: of the 16 quadrant glyphs (`▘▝▀▖▌▞▛…`) the mod picks the two-colour split that best matches those pixels, so the picture has twice the window's columns and rows. Colours come from a median-cut palette of up to 128 colours, the richest that keeps the colour pairs within the 1024 the terminal layer paints at once. It is redrawn when the window is resized. Claude Code's own text always wins: a cell holding text, a border or a fill shows the interface, not the picture.
 
 ## License
 

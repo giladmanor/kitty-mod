@@ -15,6 +15,16 @@
       "title": "Background brightness",
       "description": "How bright the watermark is, 0 to 100. Lower keeps text easier to read.",
       "default": 35
+    },
+    "resolution": {
+      "type": "string",
+      "title": "Resolution",
+      "description": "quadrant: 2x2 pixels per text cell (sharper). half: 1x2 pixels per cell (smoother colour, fewer glyphs).",
+      "options": [
+        "quadrant",
+        "half"
+      ],
+      "default": "quadrant"
     }
   }
 }

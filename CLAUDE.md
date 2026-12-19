@@ -3,13 +3,13 @@
 A Claude Code mod (function-hooks plugin) for images, video and pointer UI in the terminal. The brief is in `kitty-mod.md`.
 
 ## Layout
-- `.claude-plugin/plugin.json`: manifest and `userConfig` options (`image`, `brightness`).
+- `.claude-plugin/plugin.json`: manifest and `userConfig` options (`image`, `brightness`, `resolution`).
 - `.claude-plugin/marketplace.json`: makes this repo installable with `/plugin install kitty-mod --marketplace giladmanor/kitty-mod`.
 - `hooks/hooks.json` → `hooks/register.tsx`: the hooks module.
 - `.claude-plugin/types/` is written by the engine; never edit or commit it.
 
 ## Current features
-- Background watermark: `ui.render` on `Underlay` (terminal fullscreen layout only) draws a window-sized `Raster` of `▀` cells. The image is decoded with `sips`/`ffmpeg`/`magick` to BMP in `CLAUDE_PLUGIN_DATA`, parsed in-module, cover-cropped, dimmed, median-cut to 32 colours (the Raster paints at most 1024 colour pairs).
+- Background watermark: `ui.render` on `Underlay` (terminal fullscreen layout only) draws a window-sized `Raster`. Default `quadrant` mode: 2x2 pixels per cell via the best two-colour quadrant glyph; `half` mode: `▀` 1x2. The image is decoded with `sips`/`ffmpeg`/`magick` to BMP (max side 1400, under the 4 MiB `$.fs.read` limit) in `CLAUDE_PLUGIN_DATA`, parsed in-module, cover-cropped, dimmed, median-cut (from a 6000-pixel sample) to the largest palette of 128/96/64/48/32 whose fg/bg pairs fit the Raster's 1024. Build cost ~30-50 ms per window size; cached per size.
 
 ## Rules
 - The test image in the repo root is not licensed: it is gitignored. Never commit images in the repo root.

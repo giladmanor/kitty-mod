@@ -5,19 +5,30 @@ import type { EngineInterface, Register } from 'claude-code'
  *
  * The image is painted into the `Underlay` layer, which Claude Code draws under
  * its fullscreen interface, the size of the window, and does not scroll with
- * the chat. Each cell is an upper-half block (▀): its foreground is the top
- * pixel and its background the bottom one, so the picture has twice as many
- * pixel rows as the window has text rows. The interface always wins: wherever
+ * the chat. Each cell holds 2x2 pixels as a quadrant block glyph (▘▝▀▖▌▞▛…)
+ * in two colours, so the picture has twice the window's columns and rows
+ * (or 1x2 with upper half blocks in the "half" resolution). The interface always wins: wherever
  * there is text, a border or a fill, that cell shows the interface instead.
  */
 
 const PLUGIN = 'kitty-mod'
 const HALF_BLOCK = 0x2580
-const DECODE_MAX_SIDE = 1024
-// The Raster palette paints 1024 colour pairs at once; 32 colours keeps every
-// (top, bottom) pair within that.
-const PALETTE_SIZE = 32
+const SPACE = 0x20
+const DEFAULT_COLOR = 0x01000000
+// Quadrant glyphs by bit mask: 1 upper left, 2 upper right, 4 lower left, 8 lower right.
+const QUADRANTS = [
+  SPACE, 0x2598, 0x259d, 0x2580, 0x2596, 0x258c, 0x259e, 0x259b,
+  0x2597, 0x259a, 0x2590, 0x259c, 0x2584, 0x2599, 0x259f, 0x2588,
+]
+const DECODE_MAX_SIDE = 1400
+// The Raster palette paints 1024 colour pairs at once (the rest as their
+// nearest): use the richest palette whose pairs fit.
+const MAX_PAIRS = 1024
+const PALETTE_SIZES = [128, 96, 64, 48, 32]
+const PALETTE_SAMPLE = 6000
 const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '.tiff']
+
+type Mode = 'quadrant' | 'half'
 
 type Pixels = { width: number; height: number; rgb: Uint8Array }
 
@@ -33,6 +44,7 @@ export const register: Register = (on, options) => {
 
   const brightness = clamp(Number(options.brightness ?? 35), 0, 100) / 100
   const configured = typeof options.image === 'string' ? options.image.trim() : ''
+  const mode: Mode = options.resolution === 'half' ? 'half' : 'quadrant'
 
   on('ui.render', { component: 'Underlay' }, async ($, e, next) => {
     if (e.surface !== 'terminal' || (e.plugin !== undefined && e.plugin !== PLUGIN)) {
@@ -69,7 +81,7 @@ export const register: Register = (on, options) => {
 
     const key = `${columns}x${rows}`
     if (cached === null || cached.key !== key) {
-      cached = { key, cells: buildCells(loaded.pixels, columns, rows, brightness) }
+      cached = { key, cells: buildCells(loaded.pixels, columns, rows, brightness, mode) }
     }
 
     const { Box, Raster } = $.ui.resolve(e)
@@ -175,63 +187,171 @@ function parseBmp(bytes: Uint8Array): Pixels {
 // ---------------------------------------------------------------------------
 // Drawing: cover-crop to the window, average, dim, quantize, pack the cells.
 
-function buildCells(image: Pixels, columns: number, rows: number, brightness: number): string {
-  const targetW = columns
-  const targetH = rows * 2
-  const target = coverCrop(image, targetW, targetH, brightness)
+function buildCells(image: Pixels, columns: number, rows: number, brightness: number, mode: Mode): string {
+  const across = mode === 'quadrant' ? 2 : 1
+  const gridW = columns * across
+  const gridH = rows * 2
+  // A cell is about twice as tall as it is wide: the window's true aspect.
+  const target = coverCrop(image, gridW, gridH, columns / (rows * 2), brightness)
 
-  const palette = medianCut(target, PALETTE_SIZE)
-  const index = new Uint8Array(targetW * targetH)
-  const nearest = new Map<number, number>()
-  for (let i = 0; i < index.length; i++) {
-    const r = target[i * 3]!
-    const g = target[i * 3 + 1]!
-    const b = target[i * 3 + 2]!
-    const packed = (r << 16) | (g << 8) | b
-    let found = nearest.get(packed)
-    if (found === undefined) {
-      found = nearestColor(palette, r, g, b)
-      nearest.set(packed, found)
-    }
-    index[i] = found
-  }
+  // Try the richest palette whose (foreground, background) pairs still fit
+  // the Raster's 1024 at once; fall back to fewer colours if they do not.
+  let words = new Uint32Array(0)
+  for (const size of PALETTE_SIZES) {
+    const palette = medianCut(target, size)
+    const nearest = new Map<number, number>()
+    const pairs = new Set<number>()
+    words = new Uint32Array(columns * rows * 3)
 
-  const words = new Uint32Array(columns * rows * 3)
-  for (let row = 0; row < rows; row++) {
-    for (let col = 0; col < columns; col++) {
-      const top = palette[index[row * 2 * targetW + col]!]!
-      const bottom = palette[index[(row * 2 + 1) * targetW + col]!]!
-      const at = (row * columns + col) * 3
-      words[at] = HALF_BLOCK
-      words[at + 1] = top
-      words[at + 2] = bottom
+    for (let row = 0; row < rows; row++) {
+      for (let col = 0; col < columns; col++) {
+        const cell =
+          mode === 'quadrant'
+            ? quadrantCell(target, gridW, col * 2, row * 2)
+            : halfCell(target, gridW, col, row * 2)
+        const fg = paletteIndex(palette, nearest, cell.fg)
+        const bg = paletteIndex(palette, nearest, cell.bg)
+        const at = (row * columns + col) * 3
+        if (fg === bg || cell.glyph === SPACE) {
+          words[at] = SPACE
+          words[at + 1] = DEFAULT_COLOR
+          words[at + 2] = palette[bg]!
+          pairs.add(bg)
+        } else {
+          words[at] = cell.glyph
+          words[at + 1] = palette[fg]!
+          words[at + 2] = palette[bg]!
+          pairs.add(fg * 256 + bg + 65536)
+        }
+      }
     }
+
+    if (pairs.size <= MAX_PAIRS) break
   }
 
   return new Uint8Array(words.buffer).toBase64()
 }
 
-/** Scale the image to cover targetW x targetH square pixels, cropping the centre. */
-function coverCrop(image: Pixels, targetW: number, targetH: number, brightness: number): Uint8Array {
-  const targetAspect = targetW / targetH
+type Cell = { glyph: number; fg: number; bg: number }
+
+/** One cell from a 1x2 block: the upper half block, top pixel as foreground. */
+function halfCell(rgb: Uint8Array, gridW: number, x: number, y: number): Cell {
+  const top = pixelAt(rgb, gridW, x, y)
+  const bottom = pixelAt(rgb, gridW, x, y + 1)
+  return { glyph: HALF_BLOCK, fg: top, bg: bottom }
+}
+
+/**
+ * One cell from a 2x2 block: of the 16 quadrant glyphs, the two-colour split
+ * with the least error. The larger group is the background, since a cell
+ * crowded by text shows its background alone.
+ */
+function quadrantCell(rgb: Uint8Array, gridW: number, x: number, y: number): Cell {
+  // Order matches the quadrant bits: 1 upper left, 2 upper right, 4 lower left, 8 lower right.
+  const px = [
+    pixelAt(rgb, gridW, x, y),
+    pixelAt(rgb, gridW, x + 1, y),
+    pixelAt(rgb, gridW, x, y + 1),
+    pixelAt(rgb, gridW, x + 1, y + 1),
+  ]
+
+  let bestMask = 0
+  let bestError = Infinity
+  let bestFg = 0
+  let bestBg = 0
+  // Masks 0..7 with bit 8 clear cover each split once (a mask and its complement are the same split).
+  for (let mask = 0; mask < 8; mask++) {
+    const a = meanOf(px, mask)
+    const b = meanOf(px, ~mask & 15)
+    let error = 0
+    for (let i = 0; i < 4; i++) {
+      error += distance(px[i]!, (mask >> i) & 1 ? a : b)
+    }
+    if (error < bestError) {
+      bestError = error
+      bestMask = mask
+      bestFg = a
+      bestBg = b
+    }
+  }
+
+  if (bestMask === 0) {
+    return { glyph: SPACE, fg: bestBg, bg: bestBg }
+  }
+
+  // Make the foreground the minority (or, on a tie, keep it as found).
+  if (popcount(bestMask) > 2) {
+    return { glyph: QUADRANTS[~bestMask & 15]!, fg: bestBg, bg: bestFg }
+  }
+  return { glyph: QUADRANTS[bestMask]!, fg: bestFg, bg: bestBg }
+}
+
+function pixelAt(rgb: Uint8Array, gridW: number, x: number, y: number): number {
+  const at = (y * gridW + x) * 3
+  return (rgb[at]! << 16) | (rgb[at + 1]! << 8) | rgb[at + 2]!
+}
+
+function meanOf(px: number[], mask: number): number {
+  let r = 0
+  let g = 0
+  let b = 0
+  let n = 0
+  for (let i = 0; i < 4; i++) {
+    if ((mask >> i) & 1) {
+      const c = px[i]!
+      r += (c >> 16) & 0xff
+      g += (c >> 8) & 0xff
+      b += c & 0xff
+      n++
+    }
+  }
+  if (n === 0) return 0
+  return (Math.round(r / n) << 16) | (Math.round(g / n) << 8) | Math.round(b / n)
+}
+
+function distance(c1: number, c2: number): number {
+  const dr = ((c1 >> 16) & 0xff) - ((c2 >> 16) & 0xff)
+  const dg = ((c1 >> 8) & 0xff) - ((c2 >> 8) & 0xff)
+  const db = (c1 & 0xff) - (c2 & 0xff)
+  return 2 * dr * dr + 4 * dg * dg + 3 * db * db
+}
+
+function popcount(mask: number): number {
+  return (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) + ((mask >> 3) & 1)
+}
+
+function paletteIndex(palette: number[], cache: Map<number, number>, color: number): number {
+  let found = cache.get(color)
+  if (found === undefined) {
+    found = nearestColor(palette, (color >> 16) & 0xff, (color >> 8) & 0xff, color & 0xff)
+    cache.set(color, found)
+  }
+  return found
+}
+
+/**
+ * Scale the image to cover a gridW x gridH grid whose whole is `aspect` wide
+ * per unit of height on screen, cropping the centre.
+ */
+function coverCrop(image: Pixels, gridW: number, gridH: number, aspect: number, brightness: number): Uint8Array {
   const sourceAspect = image.width / image.height
   let cropW = image.width
   let cropH = image.height
-  if (sourceAspect > targetAspect) {
-    cropW = image.height * targetAspect
+  if (sourceAspect > aspect) {
+    cropW = image.height * aspect
   } else {
-    cropH = image.width / targetAspect
+    cropH = image.width / aspect
   }
   const left = (image.width - cropW) / 2
   const top = (image.height - cropH) / 2
-  const stepX = cropW / targetW
-  const stepY = cropH / targetH
+  const stepX = cropW / gridW
+  const stepY = cropH / gridH
 
-  const out = new Uint8Array(targetW * targetH * 3)
-  for (let ty = 0; ty < targetH; ty++) {
+  const out = new Uint8Array(gridW * gridH * 3)
+  for (let ty = 0; ty < gridH; ty++) {
     const y0 = Math.floor(top + ty * stepY)
     const y1 = Math.max(y0 + 1, Math.min(image.height, Math.floor(top + (ty + 1) * stepY)))
-    for (let tx = 0; tx < targetW; tx++) {
+    for (let tx = 0; tx < gridW; tx++) {
       const x0 = Math.floor(left + tx * stepX)
       const x1 = Math.max(x0 + 1, Math.min(image.width, Math.floor(left + (tx + 1) * stepX)))
       let r = 0
@@ -248,7 +368,7 @@ function coverCrop(image: Pixels, targetW: number, targetH: number, brightness: 
           n++
         }
       }
-      const to = (ty * targetW + tx) * 3
+      const to = (ty * gridW + tx) * 3
       out[to] = Math.round((r / n) * brightness)
       out[to + 1] = Math.round((g / n) * brightness)
       out[to + 2] = Math.round((b / n) * brightness)
@@ -260,8 +380,10 @@ function coverCrop(image: Pixels, targetW: number, targetH: number, brightness: 
 
 /** A small median-cut palette: returns colours as 0xRRGGBB. */
 function medianCut(rgb: Uint8Array, size: number): number[] {
+  // Build the palette from at most PALETTE_SAMPLE pixels, spread evenly.
   const count = rgb.length / 3
-  let boxes: Uint32Array[] = [Uint32Array.from({ length: count }, (_, i) => i)]
+  const step = Math.max(1, Math.floor(count / PALETTE_SAMPLE))
+  let boxes: Uint32Array[] = [Uint32Array.from({ length: Math.ceil(count / step) }, (_, i) => i * step)]
 
   while (boxes.length < size) {
     let widest = -1

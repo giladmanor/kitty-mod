@@ -55,7 +55,7 @@
     "gauge": {
       "type": "boolean",
       "title": "Token gauge",
-      "description": "A fuel gauge in the top-right corner, over the background and under the text: tokens left in the five-hour window (else in the context window), a red lamp below 20%, and the time to the reset. Also 'hide the gauge' / 'show the gauge'.",
+      "description": "A fuel gauge in the top-right corner, over the background and under the text: tokens left in the five-hour window (else in the context window), a red lamp below 20%, and the time to the reset. Also 'add kitty tokens gauge' / 'remove kitty token gauge'.",
       "default": true
     }
   }

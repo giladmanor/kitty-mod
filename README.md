@@ -22,7 +22,7 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - `list transitions` shows them all: `none`, `fade`, `fadeblack`, `fadewhite`, `dissolve`, `pixelize`, `radial`, `circleopen`, `wipeleft`, `slideleft`, `smoothleft`, `zoomin` and the rest of ffmpeg's `xfade` transitions
   - Ask for one the mod does not have yet and the request goes to Claude, which adds it to the mod (`CUSTOM` in `scripts/kitty_bg.py`) and sets it. After that the mod handles it alone.
 - **Token gauges** (available now): two fuel gauges in the top-right corner (150×150 px each, 50 px from the top and right edges, 20 px apart), drawn over the background and under the text. "Session 🟠", in the corner, shows how much of the five-hour token window is left (or of the context window, where there is no rate limit); "Weekly 🟠", to its left, the seven-day window. The needles ease from F towards E after every turn. Below 20% a red lamp lights. Each reads the time to its reset (`2h 14m`, `3d 6h`), updated every 30 seconds.
-  - `hide the gauge` / `show the gauge` (both gauges) saves the choice in the `gauge` option
+  - `add kitty tokens gauge` / `remove kitty token gauge` (or `show the gauge` / `hide the gauge`) switches both gauges and saves the choice in the `gauge` option, so it holds across reloads and new sessions
   - Both are one SVG template, [`overlays/tokens.svg`](overlays/tokens.svg): double-brace Python expressions over `label`, `level` (0 to 100) and `reset` are filled in, then ffmpeg's librsvg decoder renders it. Edit the SVG to restyle them. librsvg draws emoji in one colour, so coloured circle and square emoji (🟠🔴🟢…) in a label are tinted their own colour.
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
@@ -91,7 +91,7 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | `interval` | `15` | Seconds between images while cycling. |
 | `cycleCount` | `3` | How many images, from the start of the folder (by name), a plain `cycle backgrounds` goes through. `cycle backgrounds <folder>` uses all of that folder's images. |
 | `transition` | `fade` | How one image turns into the next: `none`, `fade`, or any name from `list transitions`. |
-| `gauge` | `true` | The session and weekly token gauges in the top-right corner. Also `hide the gauge` / `show the gauge`. |
+| `gauge` | `true` | The session and weekly token gauges in the top-right corner. Also `add kitty tokens gauge` / `remove kitty token gauge`. |
 
 The repository's `background-images/` folder holds sample photos; point `image`/`folder` at your own.
 

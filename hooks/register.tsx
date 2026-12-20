@@ -17,7 +17,7 @@ import type { EngineInterface, Register } from 'claude-code'
  *   "cycle backgrounds [<folder>] [recursively]", "shuffle backgrounds [<folder>]",
  *   "cycle every <n> seconds", "stop cycling", "dim/brighten the background",
  *   "background brightness <n>", "blur the background [more|less]", "unblur the background",
- *   "hide the gauge", "show the gauge",
+ *   "add kitty tokens gauge", "remove kitty token gauge" (also "hide/show the gauge"),
  *   "use the <name> transition" or "list transitions", handled here and not
  *   sent to the model. An unknown transition goes to the model, with a note
  *   asking it to add the transition to the helper and set it.
@@ -658,9 +658,13 @@ function parseCommand(text: string): Command | null {
     return { kind: 'random' }
   }
 
-  const gauge = /^(?:please\s+)?(hide|show|remove|bring\s+back)\s+(?:the\s+)?(?:token\s+|fuel\s+)?gauge(?:\s+please)?$/i.exec(line)
+  // "add kitty tokens gauge", "remove kitty token gauge", "hide the gauge", "show the token gauges"
+  const gauge =
+    /^(?:please\s+)?(add|hide|show|remove|bring\s+back)\s+(?:the\s+)?(?:kitty\s+)?(?:tokens?\s+|fuel\s+)?gauges?(?:\s+please)?$/i.exec(
+      line,
+    )
   if (gauge !== null) {
-    return { kind: 'gauge', on: /^(?:show|bring)/i.test(gauge[1]!) }
+    return { kind: 'gauge', on: /^(?:add|show|bring)/i.test(gauge[1]!) }
   }
 
   if (/^(?:list|show)\s+(?:the\s+)?(?:background\s+)?transitions$|^what\s+transitions\b/i.test(line)) {

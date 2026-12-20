@@ -12,8 +12,9 @@ Usage:
   kitty_bg.py --pid PID --cache DIR refresh      # re-send the last image (and overlay) shown (a resize, a reload, a new session)
   kitty_bg.py --pid PID --cache DIR clear
   kitty_bg.py --pid PID --cache DIR overlay TEMPLATE.svg [--set k=v ...] [--from k=v ...] [--seconds 1.5]
-              [--size 150] [--margin 50] [--corner tr]   # an SVG template over the background, under the text
-  kitty_bg.py --pid PID --cache DIR overlay --clear
+              [--slot NAME] [--size 150] [--margin 50] [--margin-x 50] [--corner tr]
+                                                 # an SVG template over the background, under the text
+  kitty_bg.py --pid PID --cache DIR overlay --slot NAME --clear
   kitty_bg.py transitions                        # the transition names, one per line
   kitty_bg.py list DIR [--recursive]             # the images in DIR, one absolute path per line
 
@@ -63,7 +64,27 @@ Z_INDEX = -1073741900
 OVERLAY_Z = -1073741830
 
 IDS = (4242, 4243)  # two image ids, swapped on every frame so a new frame lands before the old one goes
-OVERLAY_IDS = (4250, 4251)
+OVERLAY_IDS = (4250, 4251)  # the first slot's pair; later slots get their own pairs
+
+
+def overlay_ids(cache, slot):
+    """Two image ids per overlay slot, kept in slots.json so each slot keeps its pair."""
+    path = os.path.join(cache, 'slots.json')
+    try:
+        with open(path) as f:
+            slots = json.load(f)
+    except (OSError, ValueError):
+        slots = []
+    if slot not in slots:
+        slots.append(slot)
+        with open(path, 'w') as f:
+            json.dump(slots, f)
+    base = OVERLAY_IDS[0] + 2 * slots.index(slot)
+    return (base, base + 1)
+
+
+def overlay_states(cache):
+    return sorted(glob.glob(os.path.join(cache, 'overlay-*.json')))
 MAX_WIDTH = 1920
 CACHE_BYTES = 48 * 1024 * 1024  # prepared images kept, newest first (the shown one always stays)
 
@@ -113,10 +134,10 @@ def place(raw_path, width, height, cols, rows, image_id, delete_id=None):
     return seq.encode()
 
 
-def place_overlay(raw_path, size, cols, rows, xpixels, ypixels, corner, margin, image_id, delete_id=None):
-    """One write: place a square RGBA file in a corner, `margin` pixels from its two edges."""
+def place_overlay(raw_path, size, cols, rows, xpixels, ypixels, corner, margin, margin_x, image_id, delete_id=None):
+    """One write: place a square RGBA file in a corner, `margin_x` pixels from its side, `margin` from top/bottom."""
     cell_w, cell_h = max(1, xpixels // cols), max(1, ypixels // rows)
-    x = margin if 'l' in corner else xpixels - margin - size
+    x = margin_x if 'l' in corner else xpixels - margin_x - size
     y = margin if 't' in corner else ypixels - margin - size
     x, y = max(0, x), max(0, y)
     col, row = min(cols - 1, x // cell_w), min(rows - 1, y // cell_h)
@@ -130,6 +151,15 @@ def place_overlay(raw_path, size, cols, rows, xpixels, ypixels, corner, margin, 
     return seq.encode()
 
 
+# librsvg draws emoji in one colour (the text's), so the coloured circles and
+# squares are tinted their own colour instead.
+EMOJI_TINTS = {
+    '🔴': '#e8322b', '🟠': '#f7911b', '🟡': '#fdcb2e', '🟢': '#5fb846', '🔵': '#1f8ee8',
+    '🟣': '#a35fd0', '🟤': '#9a6a3d', '⚫': '#222222', '⚪': '#f2f2f2',
+    '🟥': '#e8322b', '🟧': '#f7911b', '🟨': '#fdcb2e', '🟩': '#5fb846', '🟦': '#1f8ee8',
+    '🟪': '#a35fd0', '🟫': '#9a6a3d', '⬛': '#222222', '⬜': '#f2f2f2',
+}
+
 TEMPLATE_NAMES = {'sin': math.sin, 'cos': math.cos, 'rad': math.radians, 'min': min, 'max': max,
                   'round': round, 'abs': abs, 'int': int, 'str': str}
 
@@ -142,7 +172,10 @@ def fill_template(template, values):
             result = int(result)
         if isinstance(result, float):
             result = f'{result:.3f}'.rstrip('0').rstrip('.')
-        return str(result).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+        text = str(result).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+        for emoji, colour in EMOJI_TINTS.items():
+            text = text.replace(emoji, f'<tspan fill="{colour}">{emoji}</tspan>')
+        return text
     return re.sub(r'\{\{(.*?)\}\}', value, template, flags=re.S)
 
 
@@ -192,7 +225,7 @@ def render_overlay(cache, template_path, start, end, seconds, fps, size):
 
 
 def overlay_command(args, tty, cache):
-    state_path = os.path.join(cache, 'overlay.json')
+    state_path = os.path.join(cache, f'overlay-{args.slot}.json')
     try:
         with open(state_path) as f:
             state = json.load(f)
@@ -200,7 +233,8 @@ def overlay_command(args, tty, cache):
         state = {}
     current_id = state.get('id')
     if args.clear:
-        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in OVERLAY_IDS))
+        ids = state.get('ids', [])  # a slot never drawn has nothing to clear
+        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in ids))
         if os.path.exists(state_path):
             os.remove(state_path)
         print('overlay cleared')
@@ -208,6 +242,7 @@ def overlay_command(args, tty, cache):
     if not args.template or not os.path.isfile(args.template):
         fail(f'no such overlay template: {args.template}')
     svg_decoder_check()
+    ids = overlay_ids(cache, args.slot)
     end = parse_values(args.set)
     start = {**end, **parse_values(args.from_)}
     folder, frames = render_overlay(cache, args.template, start, end, args.seconds, args.fps, args.size)
@@ -219,47 +254,53 @@ def overlay_command(args, tty, cache):
     raw = os.path.join(cache, f'ovl-{hashlib.sha1(final).hexdigest()[:16]}.rgba')
     if not os.path.exists(raw):
         os.replace(frames[-1], raw)
-        frames[-1] = raw
-    else:
-        frames[-1] = raw
+    frames[-1] = raw
     cols, rows, xpixels, ypixels = window_size(tty)
+    margin_x = args.margin if args.margin_x is None else args.margin_x
     interval = args.seconds / len(frames) if len(frames) > 1 else 0
     start_time = time.monotonic()
     previous = current_id
     for index, frame in enumerate(frames):
-        image_id = OVERLAY_IDS[1] if previous == OVERLAY_IDS[0] else OVERLAY_IDS[0]
+        image_id = ids[1] if previous == ids[0] else ids[0]
         write_tty(tty, place_overlay(frame, args.size, cols, rows, xpixels, ypixels, args.corner, args.margin,
-                                     image_id, previous))
+                                     margin_x, image_id, previous))
         previous = image_id
         delay = start_time + (index + 1) * interval - time.monotonic()
         if delay > 0 and index < len(frames) - 1:
             time.sleep(delay)
     time.sleep(0.3)
     shutil.rmtree(folder, ignore_errors=True)
-    for old in sorted(glob.glob(os.path.join(cache, 'ovl-*.rgba')), key=os.path.getmtime, reverse=True)[8:]:
-        if old != raw:
+    in_use = {raw} | {json.load(open(p)).get('raw') for p in overlay_states(cache)}
+    for old in sorted(glob.glob(os.path.join(cache, 'ovl-*.rgba')), key=os.path.getmtime, reverse=True)[12:]:
+        if old not in in_use:
             os.remove(old)
     with open(state_path, 'w') as f:
-        json.dump({'raw': raw, 'size': args.size, 'corner': args.corner, 'margin': args.margin, 'id': previous}, f)
+        json.dump({'raw': raw, 'size': args.size, 'corner': args.corner, 'margin': args.margin,
+                   'margin_x': margin_x, 'id': previous, 'ids': list(ids)}, f)
     print(f'overlay {os.path.basename(args.template)}')
 
 
 def refresh_overlay(tty, cache):
-    try:
-        with open(os.path.join(cache, 'overlay.json')) as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        return False
-    if not os.path.exists(state.get('raw', '')):
-        return False
+    """Re-place every overlay slot's last frame (a resize moves the corner)."""
+    done = False
     cols, rows, xpixels, ypixels = window_size(tty)
-    image_id = OVERLAY_IDS[1] if state.get('id') == OVERLAY_IDS[0] else OVERLAY_IDS[0]
-    write_tty(tty, place_overlay(state['raw'], state['size'], cols, rows, xpixels, ypixels, state['corner'],
-                                 state['margin'], image_id, state.get('id')))
-    state['id'] = image_id
-    with open(os.path.join(cache, 'overlay.json'), 'w') as f:
-        json.dump(state, f)
-    return True
+    for path in overlay_states(cache):
+        try:
+            with open(path) as f:
+                state = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if not os.path.exists(state.get('raw', '')) or 'ids' not in state:
+            continue
+        ids = state['ids']
+        image_id = ids[1] if state.get('id') == ids[0] else ids[0]
+        write_tty(tty, place_overlay(state['raw'], state['size'], cols, rows, xpixels, ypixels, state['corner'],
+                                     state['margin'], state.get('margin_x', state['margin']), image_id, state.get('id')))
+        state['id'] = image_id
+        with open(path, 'w') as f:
+            json.dump(state, f)
+        done = True
+    return done
 
 
 def prepare(image, cache, width, height, brightness, blur=0):
@@ -382,7 +423,9 @@ def main():
     overlay.add_argument('--seconds', type=float, default=0)
     overlay.add_argument('--fps', type=float, default=12)
     overlay.add_argument('--size', type=int, default=150)
+    overlay.add_argument('--slot', default='main')
     overlay.add_argument('--margin', type=int, default=50)
+    overlay.add_argument('--margin-x', dest='margin_x', type=int)
     overlay.add_argument('--corner', choices=('tr', 'tl', 'br', 'bl'), default='tr')
     overlay.add_argument('--clear', action='store_true')
     args = parser.parse_args()
@@ -396,9 +439,15 @@ def main():
     current_id = state.get('id')
 
     if args.command == 'clear':
-        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in (*IDS, *OVERLAY_IDS)))
-        if os.path.exists(os.path.join(args.cache, 'overlay.json')):
-            os.remove(os.path.join(args.cache, 'overlay.json'))
+        ids = [*IDS, *OVERLAY_IDS]
+        for path in overlay_states(args.cache):
+            try:
+                with open(path) as f:
+                    ids += json.load(f).get('ids', [])
+            except (OSError, ValueError):
+                pass
+            os.remove(path)
+        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in dict.fromkeys(ids)))
         # Keep which image it was, so the next session can bring it back.
         save_state(args.cache, {k: state[k] for k in ('image', 'brightness', 'blur') if k in state})
         print('cleared')

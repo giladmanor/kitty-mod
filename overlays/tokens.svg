@@ -2,6 +2,7 @@
 <!--
   kitty-mod overlay template: the token fuel gauge.
   Double-brace Python expressions are filled in by scripts/kitty_bg.py before rendering, with:
+    label  the caption, e.g. "Session 🟠" (coloured circle emoji are tinted)
     level  tokens left, 0 (E) to 100 (F)
     reset  time to the token reset, e.g. "2h 14m" (may be empty)
   The needle sweeps from -65 degrees (E) to +65 degrees (F) around the hub at (150, 165).
@@ -65,7 +66,7 @@
   <g fill="#f2f2f2" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="700" text-anchor="middle">
     <text x="66" y="156" font-size="30">E</text>
     <text x="234" y="156" font-size="30">F</text>
-    <text x="150" y="234" font-size="30" letter-spacing="1">Tokens</text>
+    <text x="150" y="234" font-size="27">{{ label }}</text>
     <text x="150" y="264" font-size="21" font-weight="400" fill="#c8c8c8">{{ ('reset ' + reset) if reset else '' }}</text>
   </g>
 

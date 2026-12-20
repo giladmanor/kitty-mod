@@ -23,7 +23,7 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - Ask for one the mod does not have yet and the request goes to Claude, which adds it to the mod (`CUSTOM` in `scripts/kitty_bg.py`) and sets it. After that the mod handles it alone.
 - **Token gauges** (available now): three gauges in the top-right corner (150×150 px each, 50 px from the top and right edges, 20 px apart), drawn over the background and under the text. "Session 🟠", in the corner, is a fuel gauge of how much of the five-hour token window is left; "Weekly 🟠", to its left, the seven-day window (both need a Claude subscription, which reports rate limits). "Context", leftmost, is a temperature gauge of how full the context window is: the needle goes from C (empty) to H (full), it reads the size (`124k / 200k`), and past 75% its thermometer breathes red. The needles ease from F towards E after every turn. On the fuel gauges, below 20% a red lamp lights, and each reads the time to its reset (`2h 14m`, `3d 6h`), updated every 30 seconds.
   - `add kitty tokens gauge` / `remove kitty token gauge` (or `show the gauge` / `hide the gauge`) switches both gauges and saves the choice in the `gauge` option, so it holds across reloads and new sessions
-  - They are SVG templates, [`overlays/tokens.svg`](overlays/tokens.svg) and [`overlays/context.svg`](overlays/context.svg): double-brace Python expressions over `label`, `level` (0 to 100), `reset` / `info` and `breath` are filled in, then ffmpeg's librsvg decoder renders them. Edit the SVGs to restyle them. librsvg draws emoji in one colour, so coloured circle and square emoji (🟠🔴🟢…) in a label are tinted their own colour.
+  - They are SVG templates, [`overlays/tokens.svg`](overlays/tokens.svg) and [`overlays/context.svg`](overlays/context.svg): double-brace Python expressions over `label`, `level` (0 to 100), `reset` / `info` and `breath` are filled in, then librsvg renders them. The expressions are a small, closed language (arithmetic, comparisons, `a if c else b`, and `mix`, `sin`, `cos`, `rad`, `min`, `max`, `round`, `abs`, `int`, `str`): no attributes, imports or other Python, so a template cannot run code. Edit the SVGs to restyle them. librsvg draws emoji in one colour, so coloured circle and square emoji (🟠🔴🟢…) in a label are tinted their own colour.
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
 - **Pointer UI** (planned): clicks and mouse movement over an image, with sub-cell positions.
@@ -61,13 +61,7 @@ claude plugin install kitty-mod --marketplace giladmanor/kitty-mod
 ### Requirements
 
 - A terminal that supports the kitty graphics protocol: Ghostty or kitty.
-- `ffmpeg` and `python3` on the `PATH`. For the token gauge, ffmpeg must be built with librsvg (SVG input); Homebrew's own build is not, so on macOS:
-  ```
-  brew tap homebrew-ffmpeg/ffmpeg
-  brew uninstall ffmpeg
-  brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-librsvg
-  ```
-  Without it the background works and the gauge reports once that ffmpeg has no SVG decoder.
+- `ffmpeg` and `python3` on the `PATH`, and for the gauges librsvg's `rsvg-convert` (`brew install ffmpeg librsvg`). Without `rsvg-convert`, an ffmpeg built with librsvg also works (`brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-librsvg`), through a temporary folder; with neither, the background works and the gauges report once that there is no SVG renderer.
 - Claude Code 2.1.353 or newer. Resizes are picked up in the fullscreen layout (the default outside tmux).
 
 ### Running from a clone
@@ -97,13 +91,23 @@ The repository's `background-images/` folder holds sample photos; point `image`/
 
 ## How it works
 
-Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre, blurs and dims it, then stores the result as raw RGB (the newest prepared images are kept, up to 48 MB). It places that at the top-left cell, scaled to the whole window, at a z-index below −1,073,741,824, which draws it under the cells' own background colours: plain cells show the image, while the selection highlight and coloured rows draw over it. Each placement is one write: save the cursor, place, restore the cursor.
+Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre, blurs and dims it, then caches the result as raw RGB (the newest prepared images are kept, up to 48 MB; these stills and a little JSON state are the only files the mod writes). It places that at the top-left cell, scaled to the whole window, at a z-index below −1,073,741,824, which draws it under the cells' own background colours: plain cells show the image, while the selection highlight and coloured rows draw over it. Each placement is one write: save the cursor, place, restore the cursor. Every command asks the terminal not to answer (`q=2`), so nothing lands in Claude Code's input.
 
-The token gauges are a second image layer, between the background and the cells' backgrounds. The helper's `overlay` command fills in the SVG template, renders it with ffmpeg (librsvg, alpha un-premultiplied) to raw RGBA, eases numbers between the old and new values over a few frames, and places it at a pixel offset inside a cell near the top-right corner. Each gauge is a named overlay slot (`--slot session`, `--slot weekly`, `--slot context`) with its own pair of image ids. A breathing overlay (`--breathe breath`) renders one breath once (`breath` going 0 → 1 → 0, 2.4 s at 8 frames a second) and hands it to a small process of its own that keeps placing the frames; it stops when the gauge is redrawn or cleared, when the session ends, or when Claude Code exits. The module redraws them on `session.measure`, which fires after every turn, and when the reset time's minute changes.
+Pixels go through memory, not files: each image is put in a POSIX shared-memory object that the terminal reads and removes (`t=s`); anything it leaves is removed after 1.5 s. Where there is no shared memory (`KITTY_MOD_TRANSPORT=direct`), images go inline as base64 (`t=d`).
 
-A transition is a run of frames made by `ffmpeg`'s `xfade` filter (about 0.15 s to make 23 frames at 1600×1200), sent at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
+The token gauges are a second image layer, between the background and the cells' backgrounds. The helper's `overlay` command fills in the SVG template, renders it with `rsvg-convert` (stdin to stdout, frames in parallel) to PNG, eases numbers between the old and new values over a few frames, and places it at a pixel offset inside a cell near the top-right corner. Each gauge is a named overlay slot (`--slot session`, `--slot weekly`, `--slot context`) with its own block of image ids. A resize re-places the images the terminal already holds, without sending them again. A breathing overlay (`--breathe breath`) renders one breath (`breath` going 0 → 1 → 0, 2.4 s at 8 frames a second) and sends its frames to the terminal once; a small process of its own then only moves placements between them (a few hundred bytes a frame, about 0.5% of a core); it stops when the gauge is redrawn or cleared, when the session ends, or when Claude Code exits. The module redraws them on `session.measure`, which fires after every turn, and when the reset time's minute changes.
+
+A transition is a run of frames made by `ffmpeg`'s `xfade` filter and streamed from its stdout, each frame sent as it arrives, at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 
 The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the last image shown (else the starting image) when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the image when the session ends.
+
+## Tests
+
+```
+python3 -m unittest discover -s tests -v
+```
+
+`tests/test_kitty_bg.py` runs the helper against a pseudo-terminal and checks every byte it writes: only graphics commands, all silent (`q=2`), cursor saved and restored, pixels through shared memory (and that none is left behind) or inline, no frame files on disk, template expressions closed to Python, bad input failing cleanly with nothing written, the breathing loop sending no pixels and ending with Claude Code, a stale pid file killing nothing else, and the CPU a breathing gauge costs. `tests/test_prompts.py` checks which prompts the mod answers itself, and that ordinary requests ("make the button brighter", "shuffle the array") still reach Claude.
 
 ## License
 

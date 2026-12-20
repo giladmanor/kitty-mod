@@ -365,8 +365,6 @@ function run(st: Runtime, $: Dollar, args: string[]): Promise<string> {
 async function show(st: Runtime, $: Dollar, image: string, fade: number, transition?: string): Promise<string> {
   const said = await run(st, $, [
     'show',
-    image,
-    '--brightness',
     String(st.settings.brightness),
     '--blur',
     String(st.settings.blur),
@@ -374,6 +372,9 @@ async function show(st: Runtime, $: Dollar, image: string, fade: number, transit
     String(fade),
     '--transition',
     transition ?? st.settings.transition,
+    // The path last, after `--`: a name starting with "-" is still a path.
+    '--',
+    image,
   ])
   st.current = image
   return said

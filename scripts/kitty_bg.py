@@ -1,15 +1,22 @@
 #!/usr/bin/env python3
-"""kitty-mod's renderer: draws a background image under the terminal's text
-with the kitty graphics protocol, and cross-fades between images.
+"""kitty-mod's renderer: draws a background image and overlays (the gauges)
+under the terminal's text with the kitty graphics protocol.
 
 Claude Code owns the terminal, so this helper writes to the terminal device of
 the Claude Code process (found from its pid) in single, self-contained writes:
-save the cursor, move to the top-left cell, place the image under the cells' backgrounds
-(Z_INDEX), restore the cursor.
+save the cursor, move to a cell, place an image under the cells' backgrounds,
+restore the cursor.
+
+Pixels go to the terminal through memory, never through files: each image is
+put in a POSIX shared-memory object that the terminal reads and removes
+(`t=s`), or, where there is none, inline as base64 (`t=d`, KITTY_MOD_TRANSPORT=direct).
+ffmpeg streams cross-fade frames through a pipe, and overlay SVGs are rendered
+by librsvg's rsvg-convert from stdin to stdout. The only files are the cache of
+prepared (scaled, dimmed) background stills and small JSON state.
 
 Usage:
   kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--blur 0] [--fade 1.5] [--transition fade] [--fps 15]
-  kitty_bg.py --pid PID --cache DIR refresh      # re-send the last image (and overlay) shown (a resize, a reload, a new session)
+  kitty_bg.py --pid PID --cache DIR refresh      # re-send the last image (and re-place overlays): a resize, a reload
   kitty_bg.py --pid PID --cache DIR clear
   kitty_bg.py --pid PID --cache DIR overlay TEMPLATE.svg [--set k=v ...] [--from k=v ...] [--seconds 1.5]
               [--slot NAME] [--size 150] [--margin 50] [--margin-x 50] [--corner tr]
@@ -20,27 +27,42 @@ Usage:
   kitty_bg.py transitions                        # the transition names, one per line
   kitty_bg.py list DIR [--recursive]             # the images in DIR, one absolute path per line
 
-Overlay templates are SVG with double-brace Python expressions over the --set values
-(numbers or text; numbers in both --from and --set are animated). Needs ffmpeg
-built with librsvg for overlays. Prints one line: what it did, or the error (exit status 1).
+Overlay templates are SVG with double-brace expressions over the --set values
+(numbers or text; numbers in both --from and --set are animated). The
+expressions are a small, safe language: arithmetic, comparisons, `a if c else b`,
+and the functions in TEMPLATE_FUNCTIONS; no attributes, no imports.
+Needs ffmpeg, and rsvg-convert (brew install librsvg) for overlays (else an
+ffmpeg built with librsvg, through a temporary folder). Prints one line: what
+it did, or the error (exit status 1).
 """
 
 import argparse
+import ast
 import base64
 import fcntl
+import functools
 import glob
 import hashlib
 import json
 import math
+import mmap
 import os
 import re
+import secrets
 import shutil
 import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
+from concurrent.futures import ThreadPoolExecutor
+
+try:
+    import _posixshmem
+except ImportError:  # no POSIX shared memory: send inline
+    _posixshmem = None
 
 # Transitions: ffmpeg xfade's built-in ones, plus CUSTOM ones defined as an
 # xfade `custom` expression (see `ffmpeg -h filter=xfade`: A and B are the two
@@ -66,30 +88,12 @@ IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '
 Z_INDEX = -1073741900
 OVERLAY_Z = -1073741830
 
-IDS = (4242, 4243)  # two image ids, swapped on every frame so a new frame lands before the old one goes
-OVERLAY_IDS = (4250, 4251)  # the first slot's pair; later slots get their own pairs
-
-
-def overlay_ids(cache, slot):
-    """Two image ids per overlay slot, kept in slots.json so each slot keeps its pair."""
-    path = os.path.join(cache, 'slots.json')
-    try:
-        with open(path) as f:
-            slots = json.load(f)
-    except (OSError, ValueError):
-        slots = []
-    if slot not in slots:
-        slots.append(slot)
-        with open(path, 'w') as f:
-            json.dump(slots, f)
-    base = OVERLAY_IDS[0] + 2 * slots.index(slot)
-    return (base, base + 1)
-
-
-def overlay_states(cache):
-    return sorted(glob.glob(os.path.join(cache, 'overlay-*.json')))
+IDS = (4242, 4243)  # the background: two image ids, swapped on every frame so a new frame lands before the old one goes
+SLOT_BASE = 4300    # overlay slots: a block of SLOT_IDS ids each, in the order slots were first drawn (slots.json)
+SLOT_IDS = 64       # [0], [1]: the drawn frame, swapped; [2:]: a breathing loop's frames, sent once
 MAX_WIDTH = 1920
 CACHE_BYTES = 48 * 1024 * 1024  # prepared images kept, newest first (the shown one always stays)
+SHM_WAIT = float(os.environ.get('KITTY_MOD_SHM_WAIT', '1.5'))  # how long the terminal gets to take shared memory
 
 
 def fail(message):
@@ -113,46 +117,111 @@ def window_size(tty):
     if xpixels == 0 or ypixels == 0:
         # The terminal does not report pixels: assume 10x20 cells.
         xpixels, ypixels = cols * 10, rows * 20
-    return cols, rows, xpixels, ypixels
+    return max(1, cols), max(1, rows), xpixels, ypixels
 
 
-def write_tty(tty, data):
-    fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY)
-    try:
-        view = memoryview(data)
+# ---------------------------------------------------------------------------
+# Talking to the terminal.
+
+def apc(keys, payload=''):
+    """One graphics command. q=2: the terminal never answers, so nothing lands in Claude Code's input."""
+    return f'\x1b_G{keys},q=2;{payload}\x1b\\' if payload else f'\x1b_G{keys},q=2\x1b\\'
+
+
+class Terminal:
+    """Writes to the tty, one write per update; pixels through shared memory (or inline)."""
+
+    def __init__(self, tty):
+        self.tty = tty
+        self.fd = os.open(tty, os.O_WRONLY | os.O_NOCTTY)
+        self.shm = _posixshmem is not None and os.environ.get('KITTY_MOD_TRANSPORT', 'shm') != 'direct'
+        self.pending = []  # shared-memory names the terminal has not taken yet
+
+    def write(self, text):
+        view = memoryview(text.encode() if isinstance(text, str) else text)
         while view:
-            view = view[os.write(fd, view):]
-    finally:
-        os.close(fd)
+            view = view[os.write(self.fd, view):]
+
+    def transmit(self, data, keys):
+        """The command(s) that send `data` with `keys` (a=T/a=t, f, s, v, i, placement keys)."""
+        if self.shm:
+            name = f'/kmod-{secrets.token_hex(8)}'  # unguessable; created exclusively, owner-only
+            fd = _posixshmem.shm_open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+            try:
+                os.ftruncate(fd, len(data))
+                with mmap.mmap(fd, len(data)) as view:
+                    view[:] = data
+            except BaseException:
+                _posixshmem.shm_unlink(name)
+                raise
+            finally:
+                os.close(fd)
+            self.pending.append(name)
+            return apc(f'{keys},t=s,S={len(data)}', base64.b64encode(name.encode()).decode())
+        encoded = base64.b64encode(data).decode()
+        chunks = [encoded[i:i + 4096] for i in range(0, len(encoded), 4096)] or ['']
+        out = []
+        for index, chunk in enumerate(chunks):
+            more = int(index < len(chunks) - 1)
+            out.append(apc(f'{keys},t=d,m={more}' if index == 0 else f'm={more}', chunk))
+        return ''.join(out)
+
+    def close(self):
+        """Give the terminal a moment to take what was sent; remove what it left."""
+        deadline = time.monotonic() + SHM_WAIT
+        while self.pending and time.monotonic() < deadline:
+            self.pending = [name for name in self.pending if shm_exists(name)]
+            if self.pending:
+                time.sleep(0.01)
+        for name in self.pending:
+            try:
+                _posixshmem.shm_unlink(name)
+            except OSError:
+                pass
+        self.pending = []
+        os.close(self.fd)
 
 
-def place(raw_path, width, height, cols, rows, image_id, delete_id=None):
-    """One write: place a raw RGB file at the top-left cell, under the text; drop the old image."""
-    payload = base64.b64encode(raw_path.encode()).decode()
-    seq = '\x1b7\x1b[1;1H'
-    seq += f'\x1b_Ga=T,f=24,t=f,s={width},v={height},i={image_id},p=1,c={cols},r={rows},C=1,z={Z_INDEX},q=2;{payload}\x1b\\'
-    if delete_id is not None:
-        seq += f'\x1b_Ga=d,d=I,i={delete_id},q=2\x1b\\'
-    seq += '\x1b8'
-    return seq.encode()
+def shm_exists(name):
+    try:
+        os.close(_posixshmem.shm_open(name, os.O_RDONLY, 0))
+        return True
+    except OSError:
+        return False
 
 
-def place_overlay(raw_path, size, cols, rows, xpixels, ypixels, corner, margin, margin_x, image_id, delete_id=None):
-    """One write: place a square RGBA file in a corner, `margin_x` pixels from its side, `margin` from top/bottom."""
+def at_cell(row, col, commands):
+    """Save the cursor, go to a cell, run the commands, restore the cursor: one unit."""
+    return f'\x1b7\x1b[{row + 1};{col + 1}H{commands}\x1b8'
+
+
+def delete(image_id, free=True):
+    """Remove an image's placements; `free` drops its data too (d=I), else it stays for re-placing (d=i)."""
+    return apc(f'a=d,d={"I" if free else "i"},i={image_id}')
+
+
+def background_keys(width, height, cols, rows, image_id):
+    return f'a=T,f=24,s={width},v={height},i={image_id},p=1,c={cols},r={rows},C=1,z={Z_INDEX}'
+
+
+def overlay_spot(size, geometry, corner, margin, margin_x):
+    """The cell and pixel offset of a square overlay `margin_x` px from its side, `margin` from top/bottom."""
+    cols, rows, xpixels, ypixels = geometry
     cell_w, cell_h = max(1, xpixels // cols), max(1, ypixels // rows)
     x = margin_x if 'l' in corner else xpixels - margin_x - size
     y = margin if 't' in corner else ypixels - margin - size
     x, y = max(0, x), max(0, y)
     col, row = min(cols - 1, x // cell_w), min(rows - 1, y // cell_h)
-    payload = base64.b64encode(raw_path.encode()).decode()
-    seq = f'\x1b7\x1b[{row + 1};{col + 1}H'
-    seq += (f'\x1b_Ga=T,f=32,t=f,s={size},v={size},i={image_id},p=1,X={x - col * cell_w},Y={y - row * cell_h},'
-            f'C=1,z={OVERLAY_Z},q=2;{payload}\x1b\\')
-    if delete_id is not None:
-        seq += f'\x1b_Ga=d,d=I,i={delete_id},q=2\x1b\\'
-    seq += '\x1b8'
-    return seq.encode()
+    return row, col, x - col * cell_w, y - row * cell_h
 
+
+def overlay_place_keys(spot, image_id):
+    _, _, dx, dy = spot
+    return f'i={image_id},p=1,X={dx},Y={dy},C=1,z={OVERLAY_Z}'
+
+
+# ---------------------------------------------------------------------------
+# Overlay templates: SVG with double-brace expressions, evaluated safely.
 
 # librsvg draws emoji in one colour (the text's), so the coloured circles and
 # squares are tinted their own colour instead.
@@ -163,22 +232,112 @@ EMOJI_TINTS = {
     '🟪': '#a35fd0', '🟫': '#9a6a3d', '⬛': '#222222', '⬜': '#f2f2f2',
 }
 
+
 def mix(a, b, t):
     """A colour between `a` and `b` (#rrggbb), `t` from 0 to 1."""
+    if not all(isinstance(c, str) and re.fullmatch(r'#[0-9a-fA-F]{6}', c) for c in (a, b)):
+        raise ValueError('mix() takes two #rrggbb colours')
     t = min(1.0, max(0.0, float(t)))
     pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
     pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
     return '#' + ''.join(f'{round(x + (y - x) * t):02x}' for x, y in zip(pa, pb))
 
 
-TEMPLATE_NAMES = {'mix': mix, 'sin': math.sin, 'cos': math.cos, 'rad': math.radians, 'min': min, 'max': max,
-                  'round': round, 'abs': abs, 'int': int, 'str': str}
+TEMPLATE_FUNCTIONS = {'mix': mix, 'sin': math.sin, 'cos': math.cos, 'rad': math.radians, 'min': min, 'max': max,
+                      'round': round, 'abs': abs, 'int': int, 'str': str}
+MAX_TEXT = 1000  # longest text an expression may make
+
+
+class TemplateError(Exception):
+    pass
+
+
+@functools.lru_cache(maxsize=256)
+def parse_expression(source):
+    try:
+        return ast.parse(source.strip(), mode='eval').body
+    except SyntaxError as error:
+        raise TemplateError(f'cannot read {{{{{source}}}}}: {error.msg}') from None
+
+
+def evaluate(node, values):
+    """A small expression language over numbers and text: no attributes, subscripts, imports or lambdas."""
+    def number(x):
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            raise TemplateError('expected a number')
+        return x
+
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str, bool)):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id in values:
+            return values[node.id]
+        raise TemplateError(f'unknown name {node.id!r}')
+    if isinstance(node, ast.BinOp):
+        left, right = evaluate(node.left, values), evaluate(node.right, values)
+        if isinstance(node.op, ast.Add) and isinstance(left, str) and isinstance(right, str):
+            if len(left) + len(right) > MAX_TEXT:
+                raise TemplateError('text too long')
+            return left + right
+        ops = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b, ast.Mult: lambda a, b: a * b,
+               ast.Div: lambda a, b: a / b, ast.Mod: lambda a, b: a % b, ast.FloorDiv: lambda a, b: a // b}
+        if type(node.op) not in ops:
+            raise TemplateError(f'operator {type(node.op).__name__} is not allowed')
+        try:
+            return ops[type(node.op)](number(left), number(right))
+        except ZeroDivisionError:
+            raise TemplateError('division by zero') from None
+    if isinstance(node, ast.UnaryOp):
+        operand = evaluate(node.operand, values)
+        if isinstance(node.op, ast.Not):
+            return not operand
+        if isinstance(node.op, ast.USub):
+            return -number(operand)
+        if isinstance(node.op, ast.UAdd):
+            return +number(operand)
+    if isinstance(node, ast.BoolOp):
+        result = None
+        for value in node.values:
+            result = evaluate(value, values)
+            if isinstance(node.op, ast.And) and not result or isinstance(node.op, ast.Or) and result:
+                return result
+        return result
+    if isinstance(node, ast.Compare):
+        left = evaluate(node.left, values)
+        ops = {ast.Eq: lambda a, b: a == b, ast.NotEq: lambda a, b: a != b, ast.Lt: lambda a, b: a < b,
+               ast.LtE: lambda a, b: a <= b, ast.Gt: lambda a, b: a > b, ast.GtE: lambda a, b: a >= b}
+        for op, comparator in zip(node.ops, node.comparators):
+            right = evaluate(comparator, values)
+            if type(op) not in ops:
+                raise TemplateError(f'comparison {type(op).__name__} is not allowed')
+            try:
+                if not ops[type(op)](left, right):
+                    return False
+            except TypeError:
+                raise TemplateError('cannot compare text with a number') from None
+            left = right
+        return True
+    if isinstance(node, ast.IfExp):
+        return evaluate(node.body if evaluate(node.test, values) else node.orelse, values)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and not node.keywords:
+        function = TEMPLATE_FUNCTIONS.get(node.func.id)
+        if function is None or node.func.id in values:
+            raise TemplateError(f'unknown function {node.func.id!r}')
+        args = [evaluate(arg, values) for arg in node.args]
+        try:
+            result = function(*args)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise TemplateError(f'{node.func.id}(): {error}') from None
+        if isinstance(result, str) and len(result) > MAX_TEXT:
+            raise TemplateError('text too long')
+        return result
+    raise TemplateError(f'{type(node).__name__} is not allowed in a template')
 
 
 def fill_template(template, values):
-    """Replace each double-brace expression with its value (numbers rounded, text escaped)."""
+    """Replace each double-brace expression with its value (numbers rounded, text escaped for XML)."""
     def value(match):
-        result = eval(match.group(1), {'__builtins__': {}, **TEMPLATE_NAMES}, dict(values))
+        result = evaluate(parse_expression(match.group(1)), values)
         if isinstance(result, bool):
             result = int(result)
         if isinstance(result, float):
@@ -194,190 +353,248 @@ def parse_values(pairs):
     values = {}
     for pair in pairs:
         key, _, text = pair.partition('=')
+        if not re.fullmatch(r'[A-Za-z_]\w*', key):
+            fail(f'bad value name: {key!r}')
         try:
-            values[key] = float(text)
+            number = float(text)
+            values[key] = number if math.isfinite(number) else text
         except ValueError:
             values[key] = text
     return values
 
 
-def svg_decoder_check():
-    if shutil.which('ffmpeg') is None:
-        fail('ffmpeg not found: install it (brew install ffmpeg)')
-    decoders = subprocess.run(['ffmpeg', '-hide_banner', '-decoders'], capture_output=True, text=True).stdout
-    if not re.search(r'\slibrsvg\s', decoders):
-        fail('ffmpeg has no SVG decoder: install one built with librsvg '
-             '(brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-librsvg)')
+def render_svgs(svgs, size):
+    """Render SVG documents to images at `size` px, in order, as they finish: (data, kitty format) each.
+
+    rsvg-convert reads stdin and writes PNG to stdout: nothing touches the disk.
+    Without it, an ffmpeg built with librsvg renders them through a temporary folder.
+    """
+    if shutil.which('rsvg-convert'):
+        def one(svg):
+            done = subprocess.run(['rsvg-convert', '-w', str(size), '-h', str(size), '-f', 'png'],
+                                  input=svg.encode(), capture_output=True, timeout=30)
+            if done.returncode != 0 or not done.stdout:
+                raise RuntimeError(f'rsvg-convert failed: {done.stderr.decode().strip()[-200:]}')
+            return done.stdout, 100
+        with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as pool:
+            yield from pool.map(one, svgs)
+        return
+    if shutil.which('ffmpeg') is None or 'librsvg' not in subprocess.run(
+            ['ffmpeg', '-hide_banner', '-decoders'], capture_output=True, text=True).stdout:
+        fail('no SVG renderer: install rsvg-convert (brew install librsvg)')
+    with tempfile.TemporaryDirectory(prefix='kitty-mod-') as folder:
+        for index, svg in enumerate(svgs):
+            with open(os.path.join(folder, f's{index:04d}.svg'), 'w') as f:
+                f.write(svg)
+        done = subprocess.run(['ffmpeg', '-loglevel', 'error', '-width', str(size), '-height', str(size),
+                               '-keep_ar', '0', '-i', os.path.join(folder, 's%04d.svg'),
+                               # librsvg hands over premultiplied alpha; the terminal expects it straight.
+                               '-vf', 'format=gbrap,unpremultiply=inplace=1,format=rgba',
+                               '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'], capture_output=True)
+        if done.returncode != 0:
+            fail(f'ffmpeg failed: {done.stderr.decode().strip()[-200:]}')
+        frame = size * size * 4
+        for i in range(0, len(done.stdout) - frame + 1, frame):
+            yield done.stdout[i:i + frame], 32
 
 
-def render_overlay(cache, template_path, start, end, seconds, fps, size):
-    """Render the template at `size` px: one RGBA file per frame, easing numbers from `start` to `end`."""
-    animated = [k for k, v in end.items() if isinstance(v, float) and isinstance(start.get(k), float) and start[k] != v]
-    count = max(1, round(seconds * fps)) if animated else 1
-    frames = []
-    for index in range(count):
-        eased = 1 - (1 - (index + 1) / count) ** 3
-        frames.append({**end, **{k: start[k] + (end[k] - start[k]) * eased for k in animated}})
-    return render_frames(os.path.join(cache, f'overlay-{os.getpid()}'), template_path, frames, fps, size)
+def image_keys(fmt, size):
+    return 'f=100' if fmt == 100 else f'f={fmt},s={size},v={size}'
 
 
-def render_frames(folder, template_path, frames, fps, size):
-    """Render one RGBA file per set of values into `folder` (made afresh), in order."""
-    with open(template_path) as f:
-        template = f.read()
-    shutil.rmtree(folder, ignore_errors=True)
-    os.makedirs(folder)
-    for index, values in enumerate(frames):
-        with open(os.path.join(folder, f's{index:04d}.svg'), 'w') as f:
-            f.write(fill_template(template, values))
-    run_ffmpeg([
-        '-width', str(size), '-height', str(size), '-keep_ar', '0',
-        '-framerate', str(fps), '-i', os.path.join(folder, 's%04d.svg'),
-        # librsvg hands over premultiplied alpha; the terminal expects it straight.
-        '-vf', 'format=gbrap,unpremultiply=inplace=1,format=rgba',
-        '-f', 'image2', '-c:v', 'rawvideo', '-pix_fmt', 'rgba', os.path.join(folder, 'f%04d.rgba'),
-    ])
-    return folder, sorted(glob.glob(os.path.join(folder, 'f*.rgba')))
+# ---------------------------------------------------------------------------
+# Overlay slots.
+
+def slot_ids(cache, slot, register=True):
+    """The slot's block of image ids; None for a slot never drawn when not registering."""
+    path = os.path.join(cache, 'slots.json')
+    try:
+        with open(path) as f:
+            slots = json.load(f)
+    except (OSError, ValueError):
+        slots = []
+    if slot not in slots:
+        if not register:
+            return None
+        slots.append(slot)
+        with open(path, 'w') as f:
+            json.dump(slots, f)
+    base = SLOT_BASE + SLOT_IDS * slots.index(slot)
+    return list(range(base, base + SLOT_IDS))
+
+
+def overlay_states(cache):
+    return sorted(glob.glob(os.path.join(cache, 'overlay-*.json')))
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, value):
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with open(tmp, 'w') as f:
+        json.dump(value, f)
+    os.replace(tmp, path)
 
 
 def stop_loop(cache, slot):
-    """Stop a slot's breathing loop, if one runs."""
+    """Stop a slot's breathing loop, if one runs; True if it did."""
     path = os.path.join(cache, f'loop-{slot}.pid')
+    stopped = False
     try:
         with open(path) as f:
-            os.kill(int(f.read().strip()), signal.SIGTERM)
+            pid = int(f.read().strip())
+        # Only our own loop: the pid file could be stale and the pid reused.
+        command = subprocess.run(['ps', '-o', 'command=', '-p', str(pid)], capture_output=True, text=True).stdout
+        if 'kitty_bg.py' in command and f'--slot {slot}' in command:
+            os.kill(pid, signal.SIGTERM)
+            stopped = True
     except (OSError, ValueError):
         pass
     if os.path.exists(path):
         os.remove(path)
+    return stopped
 
 
 def loop_command(args, tty, cache):
-    """Play a slot's loop frames over and over, until stopped or Claude Code is gone."""
-    with open(os.path.join(cache, f'overlay-{args.slot}.json')) as f:
-        state = json.load(f)
-    loop = state['loop']
-    frames = sorted(glob.glob(os.path.join(loop['dir'], 'f*.rgba')))
-    ids = state['ids']
-    previous = state.get('id')
-    interval = 1 / loop['fps']
+    """Play a slot's breath over and over (placements only: the frames are in the terminal already),
+    until stopped or Claude Code is gone."""
+    state = read_json(os.path.join(cache, f'overlay-{args.slot}.json'), {})
+    loop = state.get('loop')
+    if not loop:
+        return
+    frames, interval = loop['ids'], 1 / loop['fps']
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    term = Terminal(tty)
+    previous = state['id']
+    geometry, spot, checked = None, None, 0.0
     next_time = time.monotonic()
-    while frames:
-        for frame in frames:
-            try:
-                os.kill(args.pid, 0)
-                cols, rows, xpixels, ypixels = window_size(tty)
-                image_id = ids[1] if previous == ids[0] else ids[0]
-                write_tty(tty, place_overlay(frame, state['size'], cols, rows, xpixels, ypixels, state['corner'],
-                                             state['margin'], state['margin_x'], image_id, previous))
-            except OSError:
-                return
-            previous = image_id
-            next_time += interval
-            time.sleep(max(0.0, next_time - time.monotonic()))
+    try:
+        while True:
+            for frame in frames:
+                now = time.monotonic()
+                if now - checked > 1:
+                    os.kill(args.pid, 0)  # Claude Code still there? (OSError ends the loop)
+                    checked = now
+                size_now = window_size(tty)
+                if size_now != geometry:
+                    geometry = size_now
+                    spot = overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'])
+                term.write(at_cell(spot[0], spot[1], apc(f'a=p,{overlay_place_keys(spot, frame)}') +
+                                   delete(previous, free=False)))
+                previous = frame
+                next_time += interval
+                time.sleep(max(0.0, next_time - time.monotonic()))
+    except OSError:
+        return
 
 
 def overlay_command(args, tty, cache):
-    stop_loop(cache, args.slot)
+    looped = stop_loop(cache, args.slot)
     state_path = os.path.join(cache, f'overlay-{args.slot}.json')
-    try:
-        with open(state_path) as f:
-            state = json.load(f)
-    except (OSError, ValueError):
-        state = {}
-    current_id = state.get('id')
+    state = read_json(state_path, {})
     if args.clear:
-        ids = state.get('ids', [])  # a slot never drawn has nothing to clear
-        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in ids))
+        ids = slot_ids(cache, args.slot, register=False)
+        if ids is not None and (state or looped):
+            term = Terminal(tty)
+            term.write(''.join(delete(i) for i in [*ids[:2], *state.get('loop', {}).get('ids', [])]))
+            term.close()
         if os.path.exists(state_path):
             os.remove(state_path)
         print('overlay cleared')
         return
     if not args.template or not os.path.isfile(args.template):
         fail(f'no such overlay template: {args.template}')
-    svg_decoder_check()
-    ids = overlay_ids(cache, args.slot)
+    if not 16 <= args.size <= 1024:
+        fail('--size must be 16 to 1024')
+    with open(args.template) as f:
+        template = f.read()
+    ids = slot_ids(cache, args.slot)
     end = parse_values(args.set)
     start = {**end, **parse_values(args.from_)}
-    folder, frames = render_overlay(cache, args.template, start, end, args.seconds, args.fps, args.size)
-    if not frames:
-        fail('the overlay rendered no frames')
-    # Keep the last frame for `refresh`, named by its content.
-    with open(frames[-1], 'rb') as f:
-        final = f.read()
-    raw = os.path.join(cache, f'ovl-{hashlib.sha1(final).hexdigest()[:16]}.rgba')
-    if not os.path.exists(raw):
-        os.replace(frames[-1], raw)
-    frames[-1] = raw
-    cols, rows, xpixels, ypixels = window_size(tty)
+    animated = [k for k, v in end.items() if isinstance(v, float) and isinstance(start.get(k), float) and start[k] != v]
+    count = max(1, min(120, round(args.seconds * args.fps))) if animated else 1
+    breath = max(2, min(SLOT_IDS - 2, round(args.period * args.loop_fps))) if args.breathe else 0
+    try:
+        svgs = []
+        for index in range(count):
+            eased = 1 - (1 - (index + 1) / count) ** 3
+            svgs.append(fill_template(template, {**end,
+                                                 **{k: start[k] + (end[k] - start[k]) * eased for k in animated}}))
+        breaths = [fill_template(template, {**end,
+                                            args.breathe: (1 - math.cos(2 * math.pi * i / breath)) / 2})
+                   for i in range(breath)]
+    except TemplateError as error:
+        fail(f'{os.path.basename(args.template)}: {error}')
+
     margin_x = args.margin if args.margin_x is None else args.margin_x
-    interval = args.seconds / len(frames) if len(frames) > 1 else 0
-    start_time = time.monotonic()
-    previous = current_id
-    for index, frame in enumerate(frames):
-        image_id = ids[1] if previous == ids[0] else ids[0]
-        write_tty(tty, place_overlay(frame, args.size, cols, rows, xpixels, ypixels, args.corner, args.margin,
-                                     margin_x, image_id, previous))
-        previous = image_id
-        delay = start_time + (index + 1) * interval - time.monotonic()
-        if delay > 0 and index < len(frames) - 1:
-            time.sleep(delay)
-    time.sleep(0.3)
-    shutil.rmtree(folder, ignore_errors=True)
-    in_use = {raw} | {json.load(open(p)).get('raw') for p in overlay_states(cache)}
-    for old in sorted(glob.glob(os.path.join(cache, 'ovl-*.rgba')), key=os.path.getmtime, reverse=True)[12:]:
-        if old not in in_use:
-            os.remove(old)
-    with open(state_path, 'w') as f:
-        json.dump({'raw': raw, 'size': args.size, 'corner': args.corner, 'margin': args.margin,
-                   'margin_x': margin_x, 'id': previous, 'ids': list(ids)}, f)
-    if args.breathe:
-        # One breath, KEY easing 0 -> 1 -> 0, rendered once and played by a process of its own.
-        count = max(2, round(args.period * args.loop_fps))
-        breaths = [{**end, args.breathe: (1 - math.cos(2 * math.pi * i / count)) / 2} for i in range(count)]
-        loop_dir = os.path.join(cache, f'loop-{args.slot}')
-        render_frames(loop_dir, args.template, breaths, args.loop_fps, args.size)
-        for svg in glob.glob(os.path.join(loop_dir, '*.svg')):
-            os.remove(svg)
-        with open(state_path) as f:
-            state = json.load(f)
-        state['loop'] = {'dir': loop_dir, 'fps': args.loop_fps}
-        with open(state_path, 'w') as f:
-            json.dump(state, f)
+    geometry = window_size(tty)
+    spot = overlay_spot(args.size, geometry, args.corner, args.margin, margin_x)
+    term = Terminal(tty)
+    previous = state.get('id')
+    old_loop = state.get('loop', {}).get('ids', [])
+    try:
+        interval = args.seconds / count if count > 1 else 0
+        start_time = time.monotonic()
+        for index, (data, fmt) in enumerate(render_svgs(svgs, args.size)):
+            image_id = ids[1] if previous == ids[0] else ids[0]
+            # The old frame (and a stopped loop's frames) go in the same write the new one lands in.
+            drop = ''.join(delete(i) for i in ([previous] if previous is not None else []) + old_loop)
+            old_loop = []
+            term.write(at_cell(spot[0], spot[1],
+                               term.transmit(data, f'a=T,{image_keys(fmt, args.size)},{overlay_place_keys(spot, image_id)}')
+                               + drop))
+            previous = image_id
+            delay = start_time + (index + 1) * interval - time.monotonic()
+            if delay > 0 and index < count - 1:
+                time.sleep(delay)
+        new_state = {'size': args.size, 'corner': args.corner, 'margin': args.margin, 'margin_x': margin_x,
+                     'id': previous}
+        if breath:
+            # One breath, sent once (a=t: data only) to ids of its own; a process of its own places them in turn.
+            loop_ids = ids[2:2 + breath]
+            for frame_id, (data, fmt) in zip(loop_ids, render_svgs(breaths, args.size)):
+                term.write(term.transmit(data, f'a=t,{image_keys(fmt, args.size)},i={frame_id}'))
+            new_state['loop'] = {'ids': loop_ids, 'fps': args.loop_fps}
+        write_json(state_path, new_state)
+    finally:
+        term.close()
+    if breath:
         child = subprocess.Popen(
-            [sys.executable, os.path.abspath(__file__), '--pid', str(args.pid), '--cache', cache, 'loop', '--slot', args.slot],
+            [sys.executable, os.path.abspath(__file__), '--pid', str(args.pid), '--cache', cache, '--tty', tty,
+             'loop', '--slot', args.slot],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
         with open(os.path.join(cache, f'loop-{args.slot}.pid'), 'w') as f:
             f.write(str(child.pid))
-    print(f'overlay {os.path.basename(args.template)}{" (breathing)" if args.breathe else ""}')
+    print(f'overlay {os.path.basename(args.template)}{" (breathing)" if breath else ""}')
 
 
-def refresh_overlay(tty, cache):
-    """Re-place every overlay slot's last frame (a resize moves the corner)."""
+def refresh_overlays(term, cache, geometry):
+    """Re-place every overlay at its corner (a resize moves it): the image is in the terminal already."""
     done = False
-    cols, rows, xpixels, ypixels = window_size(tty)
     for path in overlay_states(cache):
-        try:
-            with open(path) as f:
-                state = json.load(f)
-        except (OSError, ValueError):
+        state = read_json(path)
+        if not state or 'id' not in state:
             continue
-        if not os.path.exists(state.get('raw', '')) or 'ids' not in state:
+        if state.get('loop'):
+            done = True  # its loop re-places it every frame, at the new size too
             continue
-        ids = state['ids']
-        image_id = ids[1] if state.get('id') == ids[0] else ids[0]
-        write_tty(tty, place_overlay(state['raw'], state['size'], cols, rows, xpixels, ypixels, state['corner'],
-                                     state['margin'], state.get('margin_x', state['margin']), image_id, state.get('id')))
-        state['id'] = image_id
-        with open(path, 'w') as f:
-            json.dump(state, f)
+        spot = overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'])
+        term.write(at_cell(spot[0], spot[1], apc(f'a=p,{overlay_place_keys(spot, state["id"])}')))
         done = True
     return done
 
 
+# ---------------------------------------------------------------------------
+# The background.
+
 def prepare(image, cache, width, height, brightness, blur=0):
-    """Scale to cover width x height, crop the centre, blur, dim: a raw RGB file, cached."""
+    """Scale to cover width x height, crop the centre, blur, dim: raw RGB, cached (the one kind of file kept)."""
     stat = os.stat(image)
     key = hashlib.sha1(f'{image}|{stat.st_mtime_ns}|{width}x{height}|{brightness}|{blur}'.encode()).hexdigest()[:16]
     out = os.path.join(cache, f'img-{key}.rgb')
@@ -386,34 +603,60 @@ def prepare(image, cache, width, height, brightness, blur=0):
         vf = (f'scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},'
               + (f'gblur=sigma={blur:g},' if blur > 0 else '')
               + f'colorchannelmixer={b}:0:0:0:0:{b}:0:0:0:0:{b}')
-        tmp = out + '.tmp'
-        run_ffmpeg(['-i', image, '-vf', vf, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', tmp])
+        data = run_ffmpeg(['-i', image, '-vf', vf, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'])
+        if len(data) != width * height * 3:
+            fail(f'ffmpeg made {len(data)} bytes, not a {width}x{height} image')
+        tmp = f'{out}.{os.getpid()}.tmp'
+        with open(tmp, 'wb') as f:
+            f.write(data)
         os.replace(tmp, out)
     return out
 
 
 def run_ffmpeg(args):
+    """Run ffmpeg, its output on stdout; returns it."""
     if shutil.which('ffmpeg') is None:
         fail('ffmpeg not found: install it (brew install ffmpeg)')
-    done = subprocess.run(['ffmpeg', '-y', '-loglevel', 'error', *args], capture_output=True, text=True)
+    # `-nostdin`: never read the terminal; '-i' paths are absolute, so none is taken for an option.
+    done = subprocess.run(['ffmpeg', '-nostdin', '-y', '-loglevel', 'error', *args], capture_output=True)
     if done.returncode != 0:
-        fail(f'ffmpeg failed: {done.stderr.strip().splitlines()[-1] if done.stderr.strip() else done.returncode}')
+        message = done.stderr.decode(errors='replace').strip()
+        fail(f'ffmpeg failed: {message.splitlines()[-1] if message else done.returncode}')
+    return done.stdout
 
 
-def fade_frames(cache, from_raw, to_raw, width, height, seconds, fps, transition):
-    """Blend from_raw into to_raw: one raw RGB file per frame, oldest first."""
-    folder = os.path.join(cache, f'fade-{os.getpid()}')
-    os.makedirs(folder, exist_ok=True)
+def fade_frames(from_raw, to_raw, width, height, seconds, fps, transition):
+    """Blend from_raw into to_raw: raw RGB frames streamed from ffmpeg's stdout as it makes them."""
     count = max(2, round(seconds * fps))
     raw = ['-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{width}x{height}', '-framerate', str(fps)]
-    run_ffmpeg([
-        '-stream_loop', '-1', *raw, '-i', from_raw,
-        '-stream_loop', '-1', *raw, '-i', to_raw,
-        '-filter_complex', f'[0:v][1:v]xfade={xfade_args(transition)}:duration={seconds}:offset=0,format=rgb24',
-        '-frames:v', str(count), '-f', 'image2', '-c:v', 'rawvideo', '-pix_fmt', 'rgb24',
-        os.path.join(folder, 'f%04d.rgb'),
-    ])
-    return folder, sorted(glob.glob(os.path.join(folder, 'f*.rgb')))
+    process = subprocess.Popen(
+        ['ffmpeg', '-nostdin', '-loglevel', 'error',
+         '-stream_loop', '-1', *raw, '-i', from_raw,
+         '-stream_loop', '-1', *raw, '-i', to_raw,
+         '-filter_complex', f'[0:v][1:v]xfade={xfade_args(transition)}:duration={seconds}:offset=0,format=rgb24',
+         '-frames:v', str(count), '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    size = width * height * 3
+    try:
+        while True:
+            frame = read_exactly(process.stdout, size)
+            if frame is None:
+                break
+            yield frame
+    finally:
+        process.stdout.close()
+        process.kill() if process.poll() is None else None
+        process.wait()
+
+
+def read_exactly(stream, size):
+    buffer = bytearray()
+    while len(buffer) < size:
+        chunk = stream.read(size - len(buffer))
+        if not chunk:
+            return None
+        buffer += chunk
+    return bytes(buffer)
 
 
 def xfade_args(transition):
@@ -436,7 +679,7 @@ def list_images(folder, recursive):
 
 
 def prune(cache, keep):
-    """Keep the newest prepared images (a few MB each) within CACHE_BYTES and drop the rest."""
+    """Keep the newest prepared images (a few MB each) within CACHE_BYTES and drop the rest, and older versions' files."""
     images = sorted(glob.glob(os.path.join(cache, 'img-*.rgb')), key=os.path.getmtime, reverse=True)
     used = sum(os.path.getsize(path) for path in images if path in keep)
     for path in images:
@@ -445,22 +688,23 @@ def prune(cache, keep):
         used += os.path.getsize(path)
         if used > CACHE_BYTES:
             os.remove(path)
-    for folder in glob.glob(os.path.join(cache, 'fade-*')):
-        if time.time() - os.path.getmtime(folder) > 60:
-            shutil.rmtree(folder, ignore_errors=True)
+    for pattern in ('fade-*', 'overlay-[0-9]*', 'loop-*'):  # older versions' frame folders
+        for folder in glob.glob(os.path.join(cache, pattern)):
+            if os.path.isdir(folder):
+                shutil.rmtree(folder, ignore_errors=True)
+    for path in glob.glob(os.path.join(cache, 'ovl-*.rgba')):  # older versions' overlay frames
+        os.remove(path)
+    for path in (os.path.join(cache, 'overlay.json'), os.path.join(cache, 'gauge.json')):
+        if os.path.exists(path):
+            os.remove(path)
 
 
 def load_state(cache):
-    try:
-        with open(os.path.join(cache, 'state.json')) as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
+    return read_json(os.path.join(cache, 'state.json'), {})
 
 
 def save_state(cache, state):
-    with open(os.path.join(cache, 'state.json'), 'w') as f:
-        json.dump(state, f)
+    write_json(os.path.join(cache, 'state.json'), state)
 
 
 def main():
@@ -479,6 +723,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--pid', required=True, type=int)
     parser.add_argument('--cache', required=True)
+    parser.add_argument('--tty', help='the terminal device (default: the one of --pid)')
     sub = parser.add_subparsers(dest='command', required=True)
     show = sub.add_parser('show')
     show.add_argument('image')
@@ -496,7 +741,7 @@ def main():
     overlay.add_argument('--seconds', type=float, default=0)
     overlay.add_argument('--fps', type=float, default=12)
     overlay.add_argument('--size', type=int, default=150)
-    overlay.add_argument('--slot', default='main')
+    overlay.add_argument('--slot', default='main', type=slot_name)
     overlay.add_argument('--margin', type=int, default=50)
     overlay.add_argument('--margin-x', dest='margin_x', type=int)
     overlay.add_argument('--corner', choices=('tr', 'tl', 'br', 'bl'), default='tr')
@@ -505,12 +750,14 @@ def main():
     overlay.add_argument('--period', type=float, default=2)
     overlay.add_argument('--loop-fps', dest='loop_fps', type=float, default=8)
     loop = sub.add_parser('loop')
-    loop.add_argument('--slot', required=True)
+    loop.add_argument('--slot', required=True, type=slot_name)
     args = parser.parse_args()
 
     os.makedirs(args.cache, exist_ok=True)
-    tty = find_tty(args.pid)
+    tty = args.tty or find_tty(args.pid)
     if args.command == 'overlay':
+        if args.fps <= 0 or args.loop_fps <= 0 or args.seconds < 0 or args.period <= 0:
+            fail('--fps, --loop-fps and --period must be above 0, --seconds 0 or more')
         overlay_command(args, tty, args.cache)
         return
     if args.command == 'loop':
@@ -520,35 +767,41 @@ def main():
     current_id = state.get('id')
 
     if args.command == 'clear':
-        ids = [*IDS, *OVERLAY_IDS]
         for pid_file in glob.glob(os.path.join(args.cache, 'loop-*.pid')):
             stop_loop(args.cache, os.path.basename(pid_file)[len('loop-'):-len('.pid')])
+        ids = list(IDS)
         for path in overlay_states(args.cache):
-            try:
-                with open(path) as f:
-                    ids += json.load(f).get('ids', [])
-            except (OSError, ValueError):
-                pass
+            slot_state = read_json(path, {})
+            slot = os.path.basename(path)[len('overlay-'):-len('.json')]
+            block = slot_ids(args.cache, slot, register=False) or []
+            ids += [*block[:2], *slot_state.get('loop', {}).get('ids', [])]
             os.remove(path)
-        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in dict.fromkeys(ids)))
+        term = Terminal(tty)
+        term.write(''.join(delete(i) for i in dict.fromkeys(ids)))
+        term.close()
         # Keep which image it was, so the next session can bring it back.
         save_state(args.cache, {k: state[k] for k in ('image', 'brightness', 'blur') if k in state})
         print('cleared')
         return
 
     if args.command == 'refresh':
-        overlaid = refresh_overlay(tty, args.cache)
+        term = Terminal(tty)
+        try:
+            overlaid = refresh_overlays(term, args.cache, window_size(tty))
+        finally:
+            term.close()
         if not state.get('image') or not os.path.isfile(state['image']):
-            print('refreshed the overlay' if overlaid else 'nothing to refresh')
+            print('refreshed the overlays' if overlaid else 'nothing to refresh')
             return
         image, brightness, blur, fade = state['image'], state['brightness'], state.get('blur', 0), 0
     else:
         image = os.path.abspath(os.path.expanduser(args.image))
-        brightness, blur, fade = args.brightness, max(0, args.blur), args.fade
+        brightness, blur, fade = min(100.0, max(0.0, args.brightness)), min(50.0, max(0.0, args.blur)), args.fade
         if args.transition not in TRANSITIONS:
             fail(f'unknown transition: {args.transition}')
         if args.transition == 'none':
             fade = 0
+        fade = min(10.0, max(0.0, fade))
         if not os.path.isfile(image):
             fail(f'no such image: {image}')
 
@@ -560,30 +813,41 @@ def main():
     from_raw = state.get('raw')
     same_size = state.get('size') == [width, height]
     next_id = IDS[1] if current_id == IDS[0] else IDS[0]
+    with open(to_raw, 'rb') as f:
+        final = f.read()
 
-    if fade > 0 and from_raw and same_size and os.path.exists(from_raw) and from_raw != to_raw:
-        folder, frames = fade_frames(args.cache, from_raw, to_raw, width, height, fade, args.fps, args.transition)
-        interval = fade / len(frames)
-        start = time.monotonic()
-        previous = current_id
-        for index, frame in enumerate(frames):
-            image_id = IDS[index % 2] if previous != IDS[index % 2] else IDS[(index + 1) % 2]
-            write_tty(tty, place(frame, width, height, cols, rows, image_id, previous))
-            previous = image_id
-            delay = start + (index + 1) * interval - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
-        # The terminal reads each file as it parses the command: give it a moment, then clean up.
-        next_id = IDS[1] if previous == IDS[0] else IDS[0]
-        write_tty(tty, place(to_raw, width, height, cols, rows, next_id, previous))
-        time.sleep(0.3)
-        shutil.rmtree(folder, ignore_errors=True)
-    else:
-        write_tty(tty, place(to_raw, width, height, cols, rows, next_id, current_id))
+    term = Terminal(tty)
+    try:
+        if fade > 0 and from_raw and same_size and os.path.exists(from_raw) and from_raw != to_raw:
+            fps = min(30.0, max(1.0, args.fps))
+            interval = 1 / fps
+            start = time.monotonic()
+            previous = current_id
+            for index, frame in enumerate(fade_frames(from_raw, to_raw, width, height, fade, fps, args.transition)):
+                image_id = IDS[1] if previous == IDS[0] else IDS[0]
+                term.write(at_cell(0, 0, term.transmit(frame, background_keys(width, height, cols, rows, image_id))
+                                   + (delete(previous) if previous is not None else '')))
+                previous = image_id
+                delay = start + (index + 1) * interval - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+            next_id = IDS[1] if previous == IDS[0] else IDS[0]
+            current_id = previous
+        term.write(at_cell(0, 0, term.transmit(final, background_keys(width, height, cols, rows, next_id))
+                           + (delete(current_id) if current_id is not None else '')))
+    finally:
+        term.close()
 
     prune(args.cache, {to_raw})
-    save_state(args.cache, {'image': image, 'raw': to_raw, 'size': [width, height], 'id': next_id, 'brightness': brightness, 'blur': blur})
+    save_state(args.cache, {'image': image, 'raw': to_raw, 'size': [width, height], 'id': next_id,
+                            'brightness': brightness, 'blur': blur})
     print(f'showing {image}')
+
+
+def slot_name(text):
+    if not re.fullmatch(r'[a-z0-9][a-z0-9-]{0,31}', text):
+        raise argparse.ArgumentTypeError('a slot name is lowercase letters, digits and dashes')
+    return text
 
 
 if __name__ == '__main__':

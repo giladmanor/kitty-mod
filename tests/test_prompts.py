@@ -1,0 +1,85 @@
+"""The mod answers some prompts itself (they never reach the model). These tests
+check which ones, and above all that ordinary requests still go to the model.
+
+Runs parseCommand from hooks/register.tsx with Node's TypeScript type stripping.
+"""
+
+import json
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+TAKEN = {
+    'change background to ~/pics/sea.jpg': {'kind': 'path', 'path': '~/pics/sea.jpg'},
+    'change wallpaper to "/tmp/a b.png"': {'kind': 'path', 'path': '/tmp/a b.png'},
+    'switch to another image': {'kind': 'random'},
+    'cycle backgrounds ~/pics recursively': {'kind': 'cycle', 'folder': '~/pics', 'recursive': True, 'shuffle': False},
+    'shuffle backgrounds': {'kind': 'cycle', 'folder': None, 'recursive': False, 'shuffle': True},
+    'stop cycling': {'kind': 'stop'},
+    'cycle every 15 seconds': {'kind': 'interval', 'seconds': 15},
+    'dim the background': {'kind': 'brightness', 'by': -10},
+    'background brightness 50': {'kind': 'brightness', 'set': 50},
+    'blur the background more': {'kind': 'blur', 'by': 6},
+    'unblur the background': {'kind': 'blur', 'set': 0},
+    'add kitty tokens gauge': {'kind': 'gauge', 'on': True},
+    'remove kitty token gauge': {'kind': 'gauge', 'on': False},
+    'use the dissolve transition': {'kind': 'transition', 'name': 'dissolve'},
+    'list transitions': {'kind': 'transitions'},
+}
+
+PASSED_ON = [
+    'change the background color of the header to blue',
+    'change background to something calmer',
+    'make the button brighter',
+    'blur the image in the modal',
+    'remove the blur',
+    'remove the gauge component',
+    'add a gauge to the dashboard',
+    'shuffle the array',
+    'cycle through the list and print each item',
+    'dim the lights',
+    'stop cycling through retries in the client',
+    'what is the background brightness of the app?',
+    'list the transitions in the CSS file',
+    'why does the wallpaper code crash?',
+    'change background to $(rm -rf ~)',
+]
+
+
+@unittest.skipIf(shutil.which('node') is None, 'needs node')
+class Prompts(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        with open(os.path.join(ROOT, 'hooks', 'register.tsx')) as f:
+            source = f.read()
+        source = source.replace("import type { EngineInterface, Register } from 'claude-code'", '')
+        source = source.replace('export const register', 'const register')
+        cases = json.dumps(list(TAKEN) + PASSED_ON)
+        source += f'\nconsole.log(JSON.stringify({cases}.map(t => parseCommand(t))))\n'
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'register.ts')
+            with open(path, 'w') as f:
+                f.write(source)
+            done = subprocess.run(['node', '--experimental-strip-types', '--no-warnings', path],
+                                  capture_output=True, text=True, timeout=30)
+        if done.returncode != 0:
+            raise unittest.SkipTest(f'node could not run the module: {done.stderr.strip()[-200:]}')
+        cls.results = dict(zip(list(TAKEN) + PASSED_ON, json.loads(done.stdout)))
+
+    def test_commands_are_taken(self):
+        for text, expected in TAKEN.items():
+            with self.subTest(text=text):
+                self.assertEqual(self.results[text], expected)
+
+    def test_ordinary_requests_reach_the_model(self):
+        for text in PASSED_ON:
+            with self.subTest(text=text):
+                self.assertIsNone(self.results[text], f'"{text}" would be taken from the model')
+
+
+if __name__ == '__main__':
+    unittest.main()

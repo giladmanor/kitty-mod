@@ -1,6 +1,6 @@
 {
   "name": "kitty-mod",
-  "version": "0.5.1",
+  "version": "0.6.0",
   "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a full-resolution background image, drawn with the kitty graphics protocol, with cross-fades.",
   "license": "MIT",
   "userConfig": {
@@ -55,7 +55,7 @@
     "gauge": {
       "type": "boolean",
       "title": "Token gauge",
-      "description": "A fuel gauge in the top-right corner, over the background and under the text: tokens left in the five-hour window (else in the context window), a red lamp below 20%, and the time to the reset. Also 'add kitty tokens gauge' / 'remove kitty token gauge'.",
+      "description": "Gauges in the top-right corner, over the background and under the text: Session and Weekly fuel gauges (token windows left, a red lamp below 20%, the time to the reset) and a Context temperature gauge (how full the context window is; the thermometer breathes red past 75%). Also 'add kitty tokens gauge' / 'remove kitty token gauge'.",
       "default": true
     }
   }

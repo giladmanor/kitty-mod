@@ -21,9 +21,9 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - `use the <name> transition` or `set transition to <name>` saves the choice in the mod's `transition` option
   - `list transitions` shows them all: `none`, `fade`, `fadeblack`, `fadewhite`, `dissolve`, `pixelize`, `radial`, `circleopen`, `wipeleft`, `slideleft`, `smoothleft`, `zoomin` and the rest of ffmpeg's `xfade` transitions
   - Ask for one the mod does not have yet and the request goes to Claude, which adds it to the mod (`CUSTOM` in `scripts/kitty_bg.py`) and sets it. After that the mod handles it alone.
-- **Token gauges** (available now): two fuel gauges in the top-right corner (150×150 px each, 50 px from the top and right edges, 20 px apart), drawn over the background and under the text. "Session 🟠", in the corner, shows how much of the five-hour token window is left (or of the context window, where there is no rate limit); "Weekly 🟠", to its left, the seven-day window. The needles ease from F towards E after every turn. Below 20% a red lamp lights. Each reads the time to its reset (`2h 14m`, `3d 6h`), updated every 30 seconds.
+- **Token gauges** (available now): three gauges in the top-right corner (150×150 px each, 50 px from the top and right edges, 20 px apart), drawn over the background and under the text. "Session 🟠", in the corner, is a fuel gauge of how much of the five-hour token window is left; "Weekly 🟠", to its left, the seven-day window (both need a Claude subscription, which reports rate limits). "Context", leftmost, is a temperature gauge of how full the context window is: the needle goes from C (empty) to H (full), it reads the size (`124k / 200k`), and past 75% its thermometer breathes red. The needles ease from F towards E after every turn. On the fuel gauges, below 20% a red lamp lights, and each reads the time to its reset (`2h 14m`, `3d 6h`), updated every 30 seconds.
   - `add kitty tokens gauge` / `remove kitty token gauge` (or `show the gauge` / `hide the gauge`) switches both gauges and saves the choice in the `gauge` option, so it holds across reloads and new sessions
-  - Both are one SVG template, [`overlays/tokens.svg`](overlays/tokens.svg): double-brace Python expressions over `label`, `level` (0 to 100) and `reset` are filled in, then ffmpeg's librsvg decoder renders it. Edit the SVG to restyle them. librsvg draws emoji in one colour, so coloured circle and square emoji (🟠🔴🟢…) in a label are tinted their own colour.
+  - They are SVG templates, [`overlays/tokens.svg`](overlays/tokens.svg) and [`overlays/context.svg`](overlays/context.svg): double-brace Python expressions over `label`, `level` (0 to 100), `reset` / `info` and `breath` are filled in, then ffmpeg's librsvg decoder renders them. Edit the SVGs to restyle them. librsvg draws emoji in one colour, so coloured circle and square emoji (🟠🔴🟢…) in a label are tinted their own colour.
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
 - **Pointer UI** (planned): clicks and mouse movement over an image, with sub-cell positions.
@@ -38,9 +38,9 @@ Cycling through the whole `background-images/` folder with `cycle backgrounds ba
 
 ![kitty-mod cycling backgrounds behind a Claude Code diff](docs/screenshots/background-cycling.jpg)
 
-The weekly gauge at 14% (red lamp lit) and the session gauge at 72%, as they sit side by side, rendered from `overlays/tokens.svg`:
+The context gauge at 86% (the thermometer at the red peak of a breath), the weekly gauge at 14% (red lamp lit) and the session gauge at 72%, as they sit side by side, rendered from `overlays/context.svg` and `overlays/tokens.svg`:
 
-![The weekly and session token gauges](docs/screenshots/token-gauge.png)
+![The context, weekly and session gauges](docs/screenshots/token-gauge.png)
 
 ## Installation
 
@@ -91,7 +91,7 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | `interval` | `15` | Seconds between images while cycling. |
 | `cycleCount` | `3` | How many images, from the start of the folder (by name), a plain `cycle backgrounds` goes through. `cycle backgrounds <folder>` uses all of that folder's images. |
 | `transition` | `fade` | How one image turns into the next: `none`, `fade`, or any name from `list transitions`. |
-| `gauge` | `true` | The session and weekly token gauges in the top-right corner. Also `add kitty tokens gauge` / `remove kitty token gauge`. |
+| `gauge` | `true` | The session, weekly and context gauges in the top-right corner. Also `add kitty tokens gauge` / `remove kitty token gauge`. |
 
 The repository's `background-images/` folder holds sample photos; point `image`/`folder` at your own.
 
@@ -99,7 +99,7 @@ The repository's `background-images/` folder holds sample photos; point `image`/
 
 Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre, blurs and dims it, then stores the result as raw RGB (the newest prepared images are kept, up to 48 MB). It places that at the top-left cell, scaled to the whole window, at a z-index below −1,073,741,824, which draws it under the cells' own background colours: plain cells show the image, while the selection highlight and coloured rows draw over it. Each placement is one write: save the cursor, place, restore the cursor.
 
-The token gauges are a second image layer, between the background and the cells' backgrounds. The helper's `overlay` command fills in the SVG template, renders it with ffmpeg (librsvg, alpha un-premultiplied) to raw RGBA, eases numbers between the old and new values over a few frames, and places it at a pixel offset inside a cell near the top-right corner. Each gauge is a named overlay slot (`--slot session`, `--slot weekly`) with its own pair of image ids. The module redraws them on `session.measure`, which fires after every turn, and when the reset time's minute changes.
+The token gauges are a second image layer, between the background and the cells' backgrounds. The helper's `overlay` command fills in the SVG template, renders it with ffmpeg (librsvg, alpha un-premultiplied) to raw RGBA, eases numbers between the old and new values over a few frames, and places it at a pixel offset inside a cell near the top-right corner. Each gauge is a named overlay slot (`--slot session`, `--slot weekly`, `--slot context`) with its own pair of image ids. A breathing overlay (`--breathe breath`) renders one breath once (`breath` going 0 → 1 → 0, 2.4 s at 8 frames a second) and hands it to a small process of its own that keeps placing the frames; it stops when the gauge is redrawn or cleared, when the session ends, or when Claude Code exits. The module redraws them on `session.measure`, which fires after every turn, and when the reset time's minute changes.
 
 A transition is a run of frames made by `ffmpeg`'s `xfade` filter (about 0.15 s to make 23 frames at 1600×1200), sent at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 

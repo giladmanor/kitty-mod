@@ -13,7 +13,9 @@ Usage:
   kitty_bg.py --pid PID --cache DIR clear
   kitty_bg.py --pid PID --cache DIR overlay TEMPLATE.svg [--set k=v ...] [--from k=v ...] [--seconds 1.5]
               [--slot NAME] [--size 150] [--margin 50] [--margin-x 50] [--corner tr]
-                                                 # an SVG template over the background, under the text
+              [--breathe KEY [--period 2] [--loop-fps 8]]
+                                                 # an SVG template over the background, under the text;
+                                                 # --breathe keeps it playing, KEY going 0 -> 1 -> 0 each period
   kitty_bg.py --pid PID --cache DIR overlay --slot NAME --clear
   kitty_bg.py transitions                        # the transition names, one per line
   kitty_bg.py list DIR [--recursive]             # the images in DIR, one absolute path per line
@@ -33,6 +35,7 @@ import math
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -160,7 +163,15 @@ EMOJI_TINTS = {
     '🟪': '#a35fd0', '🟫': '#9a6a3d', '⬛': '#222222', '⬜': '#f2f2f2',
 }
 
-TEMPLATE_NAMES = {'sin': math.sin, 'cos': math.cos, 'rad': math.radians, 'min': min, 'max': max,
+def mix(a, b, t):
+    """A colour between `a` and `b` (#rrggbb), `t` from 0 to 1."""
+    t = min(1.0, max(0.0, float(t)))
+    pa = [int(a[i:i + 2], 16) for i in (1, 3, 5)]
+    pb = [int(b[i:i + 2], 16) for i in (1, 3, 5)]
+    return '#' + ''.join(f'{round(x + (y - x) * t):02x}' for x, y in zip(pa, pb))
+
+
+TEMPLATE_NAMES = {'mix': mix, 'sin': math.sin, 'cos': math.cos, 'rad': math.radians, 'min': min, 'max': max,
                   'round': round, 'abs': abs, 'int': int, 'str': str}
 
 
@@ -201,17 +212,22 @@ def svg_decoder_check():
 
 def render_overlay(cache, template_path, start, end, seconds, fps, size):
     """Render the template at `size` px: one RGBA file per frame, easing numbers from `start` to `end`."""
-    with open(template_path) as f:
-        template = f.read()
     animated = [k for k, v in end.items() if isinstance(v, float) and isinstance(start.get(k), float) and start[k] != v]
     count = max(1, round(seconds * fps)) if animated else 1
-    folder = os.path.join(cache, f'overlay-{os.getpid()}')
+    frames = []
+    for index in range(count):
+        eased = 1 - (1 - (index + 1) / count) ** 3
+        frames.append({**end, **{k: start[k] + (end[k] - start[k]) * eased for k in animated}})
+    return render_frames(os.path.join(cache, f'overlay-{os.getpid()}'), template_path, frames, fps, size)
+
+
+def render_frames(folder, template_path, frames, fps, size):
+    """Render one RGBA file per set of values into `folder` (made afresh), in order."""
+    with open(template_path) as f:
+        template = f.read()
     shutil.rmtree(folder, ignore_errors=True)
     os.makedirs(folder)
-    for index in range(count):
-        t = (index + 1) / count
-        eased = 1 - (1 - t) ** 3
-        values = {**end, **{k: start[k] + (end[k] - start[k]) * eased for k in animated}}
+    for index, values in enumerate(frames):
         with open(os.path.join(folder, f's{index:04d}.svg'), 'w') as f:
             f.write(fill_template(template, values))
     run_ffmpeg([
@@ -224,7 +240,46 @@ def render_overlay(cache, template_path, start, end, seconds, fps, size):
     return folder, sorted(glob.glob(os.path.join(folder, 'f*.rgba')))
 
 
+def stop_loop(cache, slot):
+    """Stop a slot's breathing loop, if one runs."""
+    path = os.path.join(cache, f'loop-{slot}.pid')
+    try:
+        with open(path) as f:
+            os.kill(int(f.read().strip()), signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    if os.path.exists(path):
+        os.remove(path)
+
+
+def loop_command(args, tty, cache):
+    """Play a slot's loop frames over and over, until stopped or Claude Code is gone."""
+    with open(os.path.join(cache, f'overlay-{args.slot}.json')) as f:
+        state = json.load(f)
+    loop = state['loop']
+    frames = sorted(glob.glob(os.path.join(loop['dir'], 'f*.rgba')))
+    ids = state['ids']
+    previous = state.get('id')
+    interval = 1 / loop['fps']
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    next_time = time.monotonic()
+    while frames:
+        for frame in frames:
+            try:
+                os.kill(args.pid, 0)
+                cols, rows, xpixels, ypixels = window_size(tty)
+                image_id = ids[1] if previous == ids[0] else ids[0]
+                write_tty(tty, place_overlay(frame, state['size'], cols, rows, xpixels, ypixels, state['corner'],
+                                             state['margin'], state['margin_x'], image_id, previous))
+            except OSError:
+                return
+            previous = image_id
+            next_time += interval
+            time.sleep(max(0.0, next_time - time.monotonic()))
+
+
 def overlay_command(args, tty, cache):
+    stop_loop(cache, args.slot)
     state_path = os.path.join(cache, f'overlay-{args.slot}.json')
     try:
         with open(state_path) as f:
@@ -277,7 +332,25 @@ def overlay_command(args, tty, cache):
     with open(state_path, 'w') as f:
         json.dump({'raw': raw, 'size': args.size, 'corner': args.corner, 'margin': args.margin,
                    'margin_x': margin_x, 'id': previous, 'ids': list(ids)}, f)
-    print(f'overlay {os.path.basename(args.template)}')
+    if args.breathe:
+        # One breath, KEY easing 0 -> 1 -> 0, rendered once and played by a process of its own.
+        count = max(2, round(args.period * args.loop_fps))
+        breaths = [{**end, args.breathe: (1 - math.cos(2 * math.pi * i / count)) / 2} for i in range(count)]
+        loop_dir = os.path.join(cache, f'loop-{args.slot}')
+        render_frames(loop_dir, args.template, breaths, args.loop_fps, args.size)
+        for svg in glob.glob(os.path.join(loop_dir, '*.svg')):
+            os.remove(svg)
+        with open(state_path) as f:
+            state = json.load(f)
+        state['loop'] = {'dir': loop_dir, 'fps': args.loop_fps}
+        with open(state_path, 'w') as f:
+            json.dump(state, f)
+        child = subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), '--pid', str(args.pid), '--cache', cache, 'loop', '--slot', args.slot],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        with open(os.path.join(cache, f'loop-{args.slot}.pid'), 'w') as f:
+            f.write(str(child.pid))
+    print(f'overlay {os.path.basename(args.template)}{" (breathing)" if args.breathe else ""}')
 
 
 def refresh_overlay(tty, cache):
@@ -428,6 +501,11 @@ def main():
     overlay.add_argument('--margin-x', dest='margin_x', type=int)
     overlay.add_argument('--corner', choices=('tr', 'tl', 'br', 'bl'), default='tr')
     overlay.add_argument('--clear', action='store_true')
+    overlay.add_argument('--breathe', metavar='KEY')
+    overlay.add_argument('--period', type=float, default=2)
+    overlay.add_argument('--loop-fps', dest='loop_fps', type=float, default=8)
+    loop = sub.add_parser('loop')
+    loop.add_argument('--slot', required=True)
     args = parser.parse_args()
 
     os.makedirs(args.cache, exist_ok=True)
@@ -435,11 +513,16 @@ def main():
     if args.command == 'overlay':
         overlay_command(args, tty, args.cache)
         return
+    if args.command == 'loop':
+        loop_command(args, tty, args.cache)
+        return
     state = load_state(args.cache)
     current_id = state.get('id')
 
     if args.command == 'clear':
         ids = [*IDS, *OVERLAY_IDS]
+        for pid_file in glob.glob(os.path.join(args.cache, 'loop-*.pid')):
+            stop_loop(args.cache, os.path.basename(pid_file)[len('loop-'):-len('.pid')])
         for path in overlay_states(args.cache):
             try:
                 with open(path) as f:

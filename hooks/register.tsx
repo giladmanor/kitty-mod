@@ -14,7 +14,9 @@ import type { EngineInterface, Register } from 'claude-code'
  * - on a resize (seen through the fullscreen `Underlay` layer), the same image again;
  * - on a prompt such as "change background to ~/pics/sea.jpg", "change wallpaper
  *   to <path>", "change the background image to a random image",
- *   "cycle backgrounds [<folder>] [recursively]", "cycle every <n> seconds", "stop cycling",
+ *   "cycle backgrounds [<folder>] [recursively]", "shuffle backgrounds [<folder>]",
+ *   "cycle every <n> seconds", "stop cycling", "dim/brighten the background",
+ *   "background brightness <n>", "blur the background [more|less]", "unblur the background",
  *   "use the <name> transition" or "list transitions", handled here and not
  *   sent to the model. An unknown transition goes to the model, with a note
  *   asking it to add the transition to the helper and set it.
@@ -29,6 +31,7 @@ type Settings = {
   image: string
   folder: string
   brightness: number
+  blur: number
   fade: number
   interval: number
   cycleCount: number
@@ -47,12 +50,14 @@ type Runtime = {
   queue: Promise<unknown>
 }
 
-type CycleSpec = { images: string[]; index: number; where: string }
+type CycleSpec = { images: string[]; index: number; where: string; shuffle?: boolean }
 
 type Command =
   | { kind: 'path'; path: string }
   | { kind: 'random' }
-  | { kind: 'cycle'; folder: string | null; recursive: boolean }
+  | { kind: 'cycle'; folder: string | null; recursive: boolean; shuffle: boolean }
+  | { kind: 'brightness'; set?: number; by?: number }
+  | { kind: 'blur'; set?: number; by?: number }
   | { kind: 'stop' }
   | { kind: 'transition'; name: string }
   | { kind: 'transitions' }
@@ -64,6 +69,7 @@ export const register: Register = (on, options) => {
     folder:
       typeof options.folder === 'string' && options.folder.trim() !== '' ? options.folder.trim() : 'background-images',
     brightness: clamp(Number(options.brightness ?? 35), 0, 100),
+    blur: clamp(Number(options.blur ?? 0), 0, 50),
     fade: clamp(Number(options.fade ?? 1.5), 0, 10),
     interval: clamp(Number(options.interval ?? 5), 1, 3600),
     cycleCount: Math.round(clamp(Number(options.cycleCount ?? 3), 2, 100)),
@@ -152,21 +158,53 @@ export const register: Register = (on, options) => {
 
       case 'cycle': {
         stopCycle(st, $)
-        const images =
+        // A plain cycle goes through the first few images; a shuffle through the whole folder.
+        let images =
           command.folder === null
-            ? (await listImages($, settings)).slice(0, settings.cycleCount)
+            ? await listImages($, settings)
             : lines(await tool($, ['list', command.folder, ...(command.recursive ? ['--recursive'] : [])]))
+        if (command.folder === null && !command.shuffle) {
+          images = images.slice(0, settings.cycleCount)
+        }
         const where = command.folder ?? folderPath($, settings)
         if (images.length < 2) {
           return { drop: `Need at least two images in ${where} to cycle` }
         }
-        const index = Math.max(0, images.indexOf(st.current ?? ''))
+        if (command.shuffle) {
+          // Start from a new image; the one showing goes last.
+          images = shuffled(images, st.current)
+          const showing = images.indexOf(st.current ?? '')
+          if (showing >= 0) {
+            images.push(...images.splice(showing, 1))
+          }
+        }
+        const index = command.shuffle ? 0 : Math.max(0, images.indexOf(st.current ?? ''))
         if (st.current !== images[index]) {
           void show(st, $, images[index]!, settings.fade).catch(error => report($, error))
         }
-        startCycle(st, $, { images, index, where })
+        startCycle(st, $, { images, index, where, shuffle: command.shuffle })
         return {
-          drop: `Cycling ${images.length} backgrounds${command.recursive ? ' (recursively)' : ''} from ${where} every ${settings.interval}s, ${settings.transition} transition (${settings.fade}s). Say "stop cycling" to stop.`,
+          drop: `${command.shuffle ? 'Shuffling' : 'Cycling'} ${images.length} backgrounds${command.recursive ? ' (recursively)' : ''} from ${where} every ${settings.interval}s, ${settings.transition} transition (${settings.fade}s). Say "stop cycling" to stop.`,
+        }
+      }
+
+      case 'brightness':
+      case 'blur': {
+        const field = command.kind
+        const [min, max] = field === 'brightness' ? [0, 100] : [0, 50]
+        const before = settings[field]
+        const value = Math.round(clamp(command.set ?? before + (command.by ?? 0), min, max))
+        if (value === before) {
+          return { drop: `Background ${field} is already ${value}.` }
+        }
+        settings[field] = value
+        // Show it first (a quick fade), then save: saving the option reloads the mod.
+        if (st.current !== null) {
+          await show(st, $, st.current, Math.min(settings.fade, 0.6), 'fade').catch(error => report($, error))
+        }
+        const saved = await saveOption($, field, value)
+        return {
+          drop: `Background ${field} ${value > before ? 'raised' : 'lowered'} to ${value}${field === 'brightness' ? '%' : ''}${saved ? '' : ' (for this session; could not save it)'}.`,
         }
       }
 
@@ -235,16 +273,18 @@ function run(st: Runtime, $: Dollar, args: string[]): Promise<string> {
   return result
 }
 
-async function show(st: Runtime, $: Dollar, image: string, fade: number): Promise<string> {
+async function show(st: Runtime, $: Dollar, image: string, fade: number, transition?: string): Promise<string> {
   const said = await run(st, $, [
     'show',
     image,
     '--brightness',
     String(st.settings.brightness),
+    '--blur',
+    String(st.settings.blur),
     '--fade',
     String(fade),
     '--transition',
-    st.settings.transition,
+    transition ?? st.settings.transition,
   ])
   st.current = image
   return said
@@ -291,6 +331,10 @@ function startCycle(st: Runtime, $: Dollar, spec: CycleSpec): void {
       return
     }
     current.index = (current.index + 1) % current.images.length
+    if (current.index === 0 && current.shuffle === true) {
+      // A new order every round, not starting with the image just shown.
+      current.images = shuffled(current.images, current.images.at(-1) ?? null)
+    }
     void saveCycle($, current)
     void show(st, $, current.images[current.index]!, st.settings.fade).catch(error => {
       stopCycle(st, $)
@@ -331,6 +375,19 @@ async function loadCycle($: Dollar): Promise<CycleSpec | null> {
   }
 }
 
+/** A random order; `avoidFirst` is not put first (so a new round does not repeat it). */
+function shuffled(images: string[], avoidFirst: string | null): string[] {
+  const out = [...images]
+  for (let i = out.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1))
+    ;[out[i], out[j]] = [out[j]!, out[i]!]
+  }
+  if (out.length > 1 && out[0] === avoidFirst) {
+    ;[out[0], out[1]] = [out[1]!, out[0]!]
+  }
+  return out
+}
+
 // ---------------------------------------------------------------------------
 // Prompts.
 
@@ -352,18 +409,30 @@ function parseCommand(text: string): Command | null {
     return { kind: 'interval', seconds: Math.min(3600, Math.max(1, Number(interval[1]))) }
   }
 
+  const brightness = parseLevel(line, 'brightness', String.raw`dim|darken`, String.raw`brighten|lighten`, String.raw`darker|dimmer`, String.raw`brighter|lighter`)
+  if (brightness !== null) {
+    return { kind: 'brightness', ...brightness }
+  }
+  const blur = parseLevel(line, 'blur', String.raw`unblur|sharpen`, String.raw`blur`, String.raw`sharper|less\s+blurry`, String.raw`blurr(?:y|ier)|more\s+blurry`)
+  if (blur !== null) {
+    return { kind: 'blur', ...blur }
+  }
+
   const cycle =
-    /^(?:start\s+)?cycl(?:e|ing)\s+(?:through\s+)?(?:the\s+)?(?:backgrounds?|wallpapers?)(?:\s+images?)?(?:\s+(.*))?$/i.exec(line)
+    /^(?:start\s+)?(cycl(?:e|ing)|shuffl(?:e|ing))\s+(?:through\s+)?(?:the\s+)?(?:backgrounds?|wallpapers?)(?:\s+images?)?(?:\s+(.*))?$/i.exec(line)
   if (cycle !== null) {
-    let rest = (cycle[1] ?? '').trim()
+    let rest = (cycle[2] ?? '').trim()
     const recursive = /\brecursive(?:ly)?\b/i.test(rest)
+    const shuffle = /^shuffl/i.test(cycle[1]!) || SHUFFLED.test(rest)
     rest = rest
       .replace(/,?\s*\brecursive(?:ly)?\b\s*/i, ' ')
+      .replace(SHUFFLED, ' ')
+      .replace(/\s+/g, ' ')
       .trim()
       .replace(/^(?:in|from|of|under)\s+/i, '')
       .replace(/^(?:the\s+)?(?:folder|directory|dir)\s+/i, '')
     const folder = unquote(rest)
-    return { kind: 'cycle', folder: folder === '' ? null : folder, recursive }
+    return { kind: 'cycle', folder: folder === '' ? null : folder, recursive, shuffle }
   }
 
   // "switch to another image", "next background", "a different wallpaper please"
@@ -400,6 +469,56 @@ function parseCommand(text: string): Command | null {
   // Only something that looks like a file: otherwise it is a request for the model.
   const looksLikePath = path.includes('/') || path.startsWith('~') || isImage(path)
   return looksLikePath ? { kind: 'path', path } : null
+}
+
+const SHUFFLED = /,?\s*\b(?:shuffled|randomly|at\s+random|in\s+(?:a\s+)?random\s+order)\b\s*/i
+
+/**
+ * "dim the background", "make the wallpaper brighter", "background brightness 50",
+ * "set the background blur to 8", "blur the background more", "unblur the background":
+ * a level to set, or a step down/up. Steps: 10 for brightness, 6 for blur.
+ */
+function parseLevel(
+  line: string,
+  field: 'brightness' | 'blur',
+  downVerb: string,
+  upVerb: string,
+  downAdj: string,
+  upAdj: string,
+): { set?: number; by?: number } | null {
+  const step = field === 'brightness' ? 10 : 6
+  const set = new RegExp(
+    String.raw`^(?:please\s+)?(?:set\s+|change\s+)?${BACKGROUND}\s+${field}\s+(?:to\s+)?(\d+(?:\.\d+)?)\s*%?$`,
+    'i',
+  ).exec(line)
+  if (set !== null) {
+    return { set: Number(set[1]) }
+  }
+  if (field === 'blur' && new RegExp(String.raw`^(?:please\s+)?(?:remove\s+the\s+blur|no\s+blur)\s+(?:on|from)\s+${BACKGROUND}$|^no\s+${BACKGROUND}\s+blur$`, 'i').test(line)) {
+    return { set: 0 }
+  }
+  const verb = new RegExp(
+    String.raw`^(?:please\s+)?(${downVerb}|${upVerb})\s+${BACKGROUND}(?:\s+(?:a\s+(?:bit|little)|more|less|some))?(?:\s+please)?$`,
+    'i',
+  ).exec(line)
+  if (verb !== null) {
+    const up = new RegExp(String.raw`^(?:${upVerb})$`, 'i').test(verb[1]!)
+    const less = /\sless(?:\s+please)?$/i.test(line)
+    if (field === 'blur' && !up) {
+      return { set: 0 } // "unblur", "sharpen"
+    }
+    return { by: (up !== less ? 1 : -1) * step }
+  }
+  const adj = new RegExp(
+    String.raw`^(?:please\s+)?(?:make\s+)?${BACKGROUND}\s+(?:a\s+(?:bit|little)\s+)?(${downAdj}|${upAdj})(?:\s+please)?$|^(?:a\s+)?(${downAdj}|${upAdj})\s+(?:background|wallpaper)(?:\s+please)?$`,
+    'i',
+  ).exec(line)
+  if (adj !== null) {
+    const word = adj[1] ?? adj[2]!
+    const up = new RegExp(String.raw`^(?:${upAdj})$`, 'i').test(word)
+    return { by: (up ? 1 : -1) * step }
+  }
+  return null
 }
 
 function unquote(text: string): string {

@@ -6,14 +6,17 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
 
 ## Features
 
-- **Background image** (available now): a full-resolution picture behind the chat, drawn with the kitty graphics protocol under the text and the cells' background colours (so text selection and coloured rows stay visible), cropped to fill the window and dimmed so text stays readable. It stays fixed while the conversation scrolls, and is re-sent when the window is resized.
+- **Background image** (available now): a full-resolution picture behind the chat, drawn with the kitty graphics protocol under the text and the cells' background colours (so text selection and coloured rows stay visible), cropped to fill the window, dimmed (and optionally blurred) so text stays readable. It stays fixed while the conversation scrolls, and is re-sent when the window is resized.
 - **Change it by asking** (available now): type one of these at the prompt. The mod handles it itself; it is not sent to the model.
   - `change background to <image path>` or `change wallpaper to <image path>`
   - `change the background image to a random choice from background-images/`, or just `switch to another image` / `next background`
   - `cycle backgrounds`: the first 3 images of the images folder, one every 15 seconds
   - `cycle backgrounds <folder>`: every image in that folder; add `recursively` to include its subfolders
   - `cycle every <n> seconds` (or `set the cycle interval to <n>`): changes the pace, also while cycling, and saves it in the `interval` option
+  - `shuffle backgrounds [<folder>] [recursively]` (or `cycle backgrounds … shuffled` / `in random order`): the whole folder in a random order, reshuffled every round
   - `stop cycling`
+  - `dim the background` / `brighten the background` / `make the wallpaper darker|brighter`: steps of 10; `background brightness <n>` sets it (0 to 100). Saved in the `brightness` option
+  - `blur the background [more|less]`: steps of 6; `background blur <n>` sets it (0 to 50); `unblur the background` or `no background blur` removes it. Saved in the `blur` option
 - **Transitions** (available now): each change blends the new image in over the old one, a 1.5 s fade by default.
   - `use the <name> transition` or `set transition to <name>` saves the choice in the mod's `transition` option
   - `list transitions` shows them all: `none`, `fade`, `fadeblack`, `fadewhite`, `dissolve`, `pixelize`, `radial`, `circleopen`, `wipeleft`, `slideleft`, `smoothleft`, `zoomin` and the rest of ffmpeg's `xfade` transitions
@@ -70,6 +73,7 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | `image` | empty | The starting background image, absolute or relative to the mod's folder. Empty: the first image in the mod's folder, else the first in the images folder. |
 | `folder` | `background-images` | Folder of images for "random" and "cycle backgrounds", absolute or relative to the mod's folder. |
 | `brightness` | `35` | Background brightness, 0 to 100. Lower keeps text easier to read. |
+| `blur` | `0` | Gaussian blur on the background, 0 (none) to 50. A little blur keeps a busy photo from competing with the text. |
 | `fade` | `1.5` | Cross-fade duration in seconds; `0` switches at once. |
 | `interval` | `15` | Seconds between images while cycling. |
 | `cycleCount` | `3` | How many images, from the start of the folder (by name), a plain `cycle backgrounds` goes through. `cycle backgrounds <folder>` uses all of that folder's images. |
@@ -79,7 +83,7 @@ The repository's `background-images/` folder holds sample photos; point `image`/
 
 ## How it works
 
-Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre and dims it, then stores the result as raw RGB. It places that at the top-left cell, scaled to the whole window, at a z-index below −1,073,741,824, which draws it under the cells' own background colours: plain cells show the image, while the selection highlight and coloured rows draw over it. Each placement is one write: save the cursor, place, restore the cursor.
+Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre, blurs and dims it, then stores the result as raw RGB (the newest prepared images are kept, up to 48 MB). It places that at the top-left cell, scaled to the whole window, at a z-index below −1,073,741,824, which draws it under the cells' own background colours: plain cells show the image, while the selection highlight and coloured rows draw over it. Each placement is one write: save the cursor, place, restore the cursor.
 
 A transition is a run of frames made by `ffmpeg`'s `xfade` filter (about 0.15 s to make 23 frames at 1600×1200), sent at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 

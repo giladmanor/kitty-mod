@@ -8,7 +8,7 @@ save the cursor, move to the top-left cell, place the image under the cells' bac
 (Z_INDEX), restore the cursor.
 
 Usage:
-  kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--fade 1.5] [--transition fade] [--fps 15]
+  kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--blur 0] [--fade 1.5] [--transition fade] [--fps 15]
   kitty_bg.py --pid PID --cache DIR refresh      # re-send the last image shown (a resize, a reload, a new session)
   kitty_bg.py --pid PID --cache DIR clear
   kitty_bg.py transitions                        # the transition names, one per line
@@ -55,6 +55,7 @@ Z_INDEX = -1073741825
 
 IDS = (4242, 4243)  # two image ids, swapped on every frame so a new frame lands before the old one goes
 MAX_WIDTH = 1920
+CACHE_BYTES = 48 * 1024 * 1024  # prepared images kept, newest first (the shown one always stays)
 
 
 def fail(message):
@@ -102,15 +103,16 @@ def place(raw_path, width, height, cols, rows, image_id, delete_id=None):
     return seq.encode()
 
 
-def prepare(image, cache, width, height, brightness):
-    """Scale to cover width x height, crop the centre, dim: a raw RGB file, cached."""
+def prepare(image, cache, width, height, brightness, blur=0):
+    """Scale to cover width x height, crop the centre, blur, dim: a raw RGB file, cached."""
     stat = os.stat(image)
-    key = hashlib.sha1(f'{image}|{stat.st_mtime_ns}|{width}x{height}|{brightness}'.encode()).hexdigest()[:16]
+    key = hashlib.sha1(f'{image}|{stat.st_mtime_ns}|{width}x{height}|{brightness}|{blur}'.encode()).hexdigest()[:16]
     out = os.path.join(cache, f'img-{key}.rgb')
     if not os.path.exists(out):
         b = f'{brightness:.3f}'
         vf = (f'scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},'
-              f'colorchannelmixer={b}:0:0:0:0:{b}:0:0:0:0:{b}')
+              + (f'gblur=sigma={blur:g},' if blur > 0 else '')
+              + f'colorchannelmixer={b}:0:0:0:0:{b}:0:0:0:0:{b}')
         tmp = out + '.tmp'
         run_ffmpeg(['-i', image, '-vf', vf, '-frames:v', '1', '-f', 'rawvideo', '-pix_fmt', 'rgb24', tmp])
         os.replace(tmp, out)
@@ -161,10 +163,14 @@ def list_images(folder, recursive):
 
 
 def prune(cache, keep):
-    """Keep the newest prepared images (a few MB each) and drop the rest."""
+    """Keep the newest prepared images (a few MB each) within CACHE_BYTES and drop the rest."""
     images = sorted(glob.glob(os.path.join(cache, 'img-*.rgb')), key=os.path.getmtime, reverse=True)
+    used = sum(os.path.getsize(path) for path in images if path in keep)
     for path in images:
-        if path not in keep and images.index(path) >= 6:
+        if path in keep:
+            continue
+        used += os.path.getsize(path)
+        if used > CACHE_BYTES:
             os.remove(path)
     for folder in glob.glob(os.path.join(cache, 'fade-*')):
         if time.time() - os.path.getmtime(folder) > 60:
@@ -204,6 +210,7 @@ def main():
     show = sub.add_parser('show')
     show.add_argument('image')
     show.add_argument('--brightness', type=float, default=35)
+    show.add_argument('--blur', type=float, default=0)
     show.add_argument('--fade', type=float, default=0)
     show.add_argument('--fps', type=float, default=15)
     show.add_argument('--transition', default='fade')
@@ -219,7 +226,7 @@ def main():
     if args.command == 'clear':
         write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in IDS))
         # Keep which image it was, so the next session can bring it back.
-        save_state(args.cache, {k: state[k] for k in ('image', 'brightness') if k in state})
+        save_state(args.cache, {k: state[k] for k in ('image', 'brightness', 'blur') if k in state})
         print('cleared')
         return
 
@@ -227,10 +234,10 @@ def main():
         if not state.get('image') or not os.path.isfile(state['image']):
             print('nothing to refresh')
             return
-        image, brightness, fade = state['image'], state['brightness'], 0
+        image, brightness, blur, fade = state['image'], state['brightness'], state.get('blur', 0), 0
     else:
         image = os.path.abspath(os.path.expanduser(args.image))
-        brightness, fade = args.brightness, args.fade
+        brightness, blur, fade = args.brightness, max(0, args.blur), args.fade
         if args.transition not in TRANSITIONS:
             fail(f'unknown transition: {args.transition}')
         if args.transition == 'none':
@@ -241,7 +248,7 @@ def main():
     cols, rows, xpixels, ypixels = window_size(tty)
     width = min(xpixels, MAX_WIDTH)
     height = max(1, round(width * ypixels / xpixels))
-    to_raw = prepare(image, args.cache, width, height, brightness / 100)
+    to_raw = prepare(image, args.cache, width, height, brightness / 100, blur)
 
     from_raw = state.get('raw')
     same_size = state.get('size') == [width, height]
@@ -268,7 +275,7 @@ def main():
         write_tty(tty, place(to_raw, width, height, cols, rows, next_id, current_id))
 
     prune(args.cache, {to_raw})
-    save_state(args.cache, {'image': image, 'raw': to_raw, 'size': [width, height], 'id': next_id, 'brightness': brightness})
+    save_state(args.cache, {'image': image, 'raw': to_raw, 'size': [width, height], 'id': next_id, 'brightness': brightness, 'blur': blur})
     print(f'showing {image}')
 
 

@@ -1,6 +1,6 @@
 {
   "name": "kitty-mod",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a full-resolution background image, drawn with the kitty graphics protocol, with cross-fades.",
   "license": "MIT",
   "userConfig": {
@@ -21,6 +21,12 @@
       "title": "Background brightness",
       "description": "How bright the background is, 0 to 100. Lower keeps text easier to read.",
       "default": 35
+    },
+    "blur": {
+      "type": "number",
+      "title": "Background blur",
+      "description": "Gaussian blur on the background, 0 (none) to 50. Also set by saying 'blur the background' or 'unblur the background'.",
+      "default": 0
     },
     "fade": {
       "type": "number",

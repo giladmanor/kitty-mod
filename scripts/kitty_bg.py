@@ -9,12 +9,17 @@ save the cursor, move to the top-left cell, place the image under the cells' bac
 
 Usage:
   kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--blur 0] [--fade 1.5] [--transition fade] [--fps 15]
-  kitty_bg.py --pid PID --cache DIR refresh      # re-send the last image shown (a resize, a reload, a new session)
+  kitty_bg.py --pid PID --cache DIR refresh      # re-send the last image (and overlay) shown (a resize, a reload, a new session)
   kitty_bg.py --pid PID --cache DIR clear
+  kitty_bg.py --pid PID --cache DIR overlay TEMPLATE.svg [--set k=v ...] [--from k=v ...] [--seconds 1.5]
+              [--size 150] [--margin 50] [--corner tr]   # an SVG template over the background, under the text
+  kitty_bg.py --pid PID --cache DIR overlay --clear
   kitty_bg.py transitions                        # the transition names, one per line
   kitty_bg.py list DIR [--recursive]             # the images in DIR, one absolute path per line
 
-Needs ffmpeg. Prints one line: what it did, or the error (exit status 1).
+Overlay templates are SVG with double-brace Python expressions over the --set values
+(numbers or text; numbers in both --from and --set are animated). Needs ffmpeg
+built with librsvg for overlays. Prints one line: what it did, or the error (exit status 1).
 """
 
 import argparse
@@ -23,7 +28,9 @@ import fcntl
 import glob
 import hashlib
 import json
+import math
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -51,9 +58,12 @@ IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '
 # Layer: below INT32_MIN/2 draws under the cells' own background colours, so the
 # selection highlight and any coloured cell show over the image; plain cells
 # (the default background) stay see-through.
-Z_INDEX = -1073741825
+# Overlays (the token gauge) sit above the background, still under the cells' backgrounds.
+Z_INDEX = -1073741900
+OVERLAY_Z = -1073741830
 
 IDS = (4242, 4243)  # two image ids, swapped on every frame so a new frame lands before the old one goes
+OVERLAY_IDS = (4250, 4251)
 MAX_WIDTH = 1920
 CACHE_BYTES = 48 * 1024 * 1024  # prepared images kept, newest first (the shown one always stays)
 
@@ -101,6 +111,155 @@ def place(raw_path, width, height, cols, rows, image_id, delete_id=None):
         seq += f'\x1b_Ga=d,d=I,i={delete_id},q=2\x1b\\'
     seq += '\x1b8'
     return seq.encode()
+
+
+def place_overlay(raw_path, size, cols, rows, xpixels, ypixels, corner, margin, image_id, delete_id=None):
+    """One write: place a square RGBA file in a corner, `margin` pixels from its two edges."""
+    cell_w, cell_h = max(1, xpixels // cols), max(1, ypixels // rows)
+    x = margin if 'l' in corner else xpixels - margin - size
+    y = margin if 't' in corner else ypixels - margin - size
+    x, y = max(0, x), max(0, y)
+    col, row = min(cols - 1, x // cell_w), min(rows - 1, y // cell_h)
+    payload = base64.b64encode(raw_path.encode()).decode()
+    seq = f'\x1b7\x1b[{row + 1};{col + 1}H'
+    seq += (f'\x1b_Ga=T,f=32,t=f,s={size},v={size},i={image_id},p=1,X={x - col * cell_w},Y={y - row * cell_h},'
+            f'C=1,z={OVERLAY_Z},q=2;{payload}\x1b\\')
+    if delete_id is not None:
+        seq += f'\x1b_Ga=d,d=I,i={delete_id},q=2\x1b\\'
+    seq += '\x1b8'
+    return seq.encode()
+
+
+TEMPLATE_NAMES = {'sin': math.sin, 'cos': math.cos, 'rad': math.radians, 'min': min, 'max': max,
+                  'round': round, 'abs': abs, 'int': int, 'str': str}
+
+
+def fill_template(template, values):
+    """Replace each double-brace expression with its value (numbers rounded, text escaped)."""
+    def value(match):
+        result = eval(match.group(1), {'__builtins__': {}, **TEMPLATE_NAMES}, dict(values))
+        if isinstance(result, bool):
+            result = int(result)
+        if isinstance(result, float):
+            result = f'{result:.3f}'.rstrip('0').rstrip('.')
+        return str(result).replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;')
+    return re.sub(r'\{\{(.*?)\}\}', value, template, flags=re.S)
+
+
+def parse_values(pairs):
+    values = {}
+    for pair in pairs:
+        key, _, text = pair.partition('=')
+        try:
+            values[key] = float(text)
+        except ValueError:
+            values[key] = text
+    return values
+
+
+def svg_decoder_check():
+    if shutil.which('ffmpeg') is None:
+        fail('ffmpeg not found: install it (brew install ffmpeg)')
+    decoders = subprocess.run(['ffmpeg', '-hide_banner', '-decoders'], capture_output=True, text=True).stdout
+    if not re.search(r'\slibrsvg\s', decoders):
+        fail('ffmpeg has no SVG decoder: install one built with librsvg '
+             '(brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-librsvg)')
+
+
+def render_overlay(cache, template_path, start, end, seconds, fps, size):
+    """Render the template at `size` px: one RGBA file per frame, easing numbers from `start` to `end`."""
+    with open(template_path) as f:
+        template = f.read()
+    animated = [k for k, v in end.items() if isinstance(v, float) and isinstance(start.get(k), float) and start[k] != v]
+    count = max(1, round(seconds * fps)) if animated else 1
+    folder = os.path.join(cache, f'overlay-{os.getpid()}')
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    for index in range(count):
+        t = (index + 1) / count
+        eased = 1 - (1 - t) ** 3
+        values = {**end, **{k: start[k] + (end[k] - start[k]) * eased for k in animated}}
+        with open(os.path.join(folder, f's{index:04d}.svg'), 'w') as f:
+            f.write(fill_template(template, values))
+    run_ffmpeg([
+        '-width', str(size), '-height', str(size), '-keep_ar', '0',
+        '-framerate', str(fps), '-i', os.path.join(folder, 's%04d.svg'),
+        # librsvg hands over premultiplied alpha; the terminal expects it straight.
+        '-vf', 'format=gbrap,unpremultiply=inplace=1,format=rgba',
+        '-f', 'image2', '-c:v', 'rawvideo', '-pix_fmt', 'rgba', os.path.join(folder, 'f%04d.rgba'),
+    ])
+    return folder, sorted(glob.glob(os.path.join(folder, 'f*.rgba')))
+
+
+def overlay_command(args, tty, cache):
+    state_path = os.path.join(cache, 'overlay.json')
+    try:
+        with open(state_path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    current_id = state.get('id')
+    if args.clear:
+        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in OVERLAY_IDS))
+        if os.path.exists(state_path):
+            os.remove(state_path)
+        print('overlay cleared')
+        return
+    if not args.template or not os.path.isfile(args.template):
+        fail(f'no such overlay template: {args.template}')
+    svg_decoder_check()
+    end = parse_values(args.set)
+    start = {**end, **parse_values(args.from_)}
+    folder, frames = render_overlay(cache, args.template, start, end, args.seconds, args.fps, args.size)
+    if not frames:
+        fail('the overlay rendered no frames')
+    # Keep the last frame for `refresh`, named by its content.
+    with open(frames[-1], 'rb') as f:
+        final = f.read()
+    raw = os.path.join(cache, f'ovl-{hashlib.sha1(final).hexdigest()[:16]}.rgba')
+    if not os.path.exists(raw):
+        os.replace(frames[-1], raw)
+        frames[-1] = raw
+    else:
+        frames[-1] = raw
+    cols, rows, xpixels, ypixels = window_size(tty)
+    interval = args.seconds / len(frames) if len(frames) > 1 else 0
+    start_time = time.monotonic()
+    previous = current_id
+    for index, frame in enumerate(frames):
+        image_id = OVERLAY_IDS[1] if previous == OVERLAY_IDS[0] else OVERLAY_IDS[0]
+        write_tty(tty, place_overlay(frame, args.size, cols, rows, xpixels, ypixels, args.corner, args.margin,
+                                     image_id, previous))
+        previous = image_id
+        delay = start_time + (index + 1) * interval - time.monotonic()
+        if delay > 0 and index < len(frames) - 1:
+            time.sleep(delay)
+    time.sleep(0.3)
+    shutil.rmtree(folder, ignore_errors=True)
+    for old in sorted(glob.glob(os.path.join(cache, 'ovl-*.rgba')), key=os.path.getmtime, reverse=True)[8:]:
+        if old != raw:
+            os.remove(old)
+    with open(state_path, 'w') as f:
+        json.dump({'raw': raw, 'size': args.size, 'corner': args.corner, 'margin': args.margin, 'id': previous}, f)
+    print(f'overlay {os.path.basename(args.template)}')
+
+
+def refresh_overlay(tty, cache):
+    try:
+        with open(os.path.join(cache, 'overlay.json')) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        return False
+    if not os.path.exists(state.get('raw', '')):
+        return False
+    cols, rows, xpixels, ypixels = window_size(tty)
+    image_id = OVERLAY_IDS[1] if state.get('id') == OVERLAY_IDS[0] else OVERLAY_IDS[0]
+    write_tty(tty, place_overlay(state['raw'], state['size'], cols, rows, xpixels, ypixels, state['corner'],
+                                 state['margin'], image_id, state.get('id')))
+    state['id'] = image_id
+    with open(os.path.join(cache, 'overlay.json'), 'w') as f:
+        json.dump(state, f)
+    return True
 
 
 def prepare(image, cache, width, height, brightness, blur=0):
@@ -216,23 +375,39 @@ def main():
     show.add_argument('--transition', default='fade')
     sub.add_parser('refresh')
     sub.add_parser('clear')
+    overlay = sub.add_parser('overlay')
+    overlay.add_argument('template', nargs='?')
+    overlay.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
+    overlay.add_argument('--from', dest='from_', action='append', default=[], metavar='KEY=VALUE')
+    overlay.add_argument('--seconds', type=float, default=0)
+    overlay.add_argument('--fps', type=float, default=12)
+    overlay.add_argument('--size', type=int, default=150)
+    overlay.add_argument('--margin', type=int, default=50)
+    overlay.add_argument('--corner', choices=('tr', 'tl', 'br', 'bl'), default='tr')
+    overlay.add_argument('--clear', action='store_true')
     args = parser.parse_args()
 
     os.makedirs(args.cache, exist_ok=True)
     tty = find_tty(args.pid)
+    if args.command == 'overlay':
+        overlay_command(args, tty, args.cache)
+        return
     state = load_state(args.cache)
     current_id = state.get('id')
 
     if args.command == 'clear':
-        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in IDS))
+        write_tty(tty, b''.join(f'\x1b_Ga=d,d=I,i={i},q=2\x1b\\'.encode() for i in (*IDS, *OVERLAY_IDS)))
+        if os.path.exists(os.path.join(args.cache, 'overlay.json')):
+            os.remove(os.path.join(args.cache, 'overlay.json'))
         # Keep which image it was, so the next session can bring it back.
         save_state(args.cache, {k: state[k] for k in ('image', 'brightness', 'blur') if k in state})
         print('cleared')
         return
 
     if args.command == 'refresh':
+        overlaid = refresh_overlay(tty, args.cache)
         if not state.get('image') or not os.path.isfile(state['image']):
-            print('nothing to refresh')
+            print('refreshed the overlay' if overlaid else 'nothing to refresh')
             return
         image, brightness, blur, fade = state['image'], state['brightness'], state.get('blur', 0), 0
     else:

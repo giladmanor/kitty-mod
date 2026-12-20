@@ -21,6 +21,9 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - `use the <name> transition` or `set transition to <name>` saves the choice in the mod's `transition` option
   - `list transitions` shows them all: `none`, `fade`, `fadeblack`, `fadewhite`, `dissolve`, `pixelize`, `radial`, `circleopen`, `wipeleft`, `slideleft`, `smoothleft`, `zoomin` and the rest of ffmpeg's `xfade` transitions
   - Ask for one the mod does not have yet and the request goes to Claude, which adds it to the mod (`CUSTOM` in `scripts/kitty_bg.py`) and sets it. After that the mod handles it alone.
+- **Token gauge** (available now): a fuel gauge in the top-right corner (150×150 px, 50 px from the top and right edges), drawn over the background and under the text. The needle shows how much of the five-hour token window is left (or of the context window, where there is no rate limit), easing from F towards E after every turn. Below 20% a red lamp lights. Under "Tokens" it reads the time to the reset, updated every 30 seconds.
+  - `hide the gauge` / `show the gauge` saves the choice in the `gauge` option
+  - The gauge is an SVG template, [`overlays/tokens.svg`](overlays/tokens.svg): double-brace Python expressions over `level` (0 to 100) and `reset` (such as `2h 14m`) are filled in, then ffmpeg's librsvg decoder renders it. Edit the SVG to restyle it.
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
 - **Pointer UI** (planned): clicks and mouse movement over an image, with sub-cell positions.
@@ -34,6 +37,10 @@ A photo from `background-images/` behind a Claude Code session in Ghostty, at th
 Cycling through the whole `background-images/` folder with `cycle backgrounds background-images`. The last line, "Cycling 11 backgrounds from background-images every 5s, fade transition (1.5s)", is the mod's own answer, and a code diff stays readable over the photo.
 
 ![kitty-mod cycling backgrounds behind a Claude Code diff](docs/screenshots/background-cycling.jpg)
+
+The token gauge at 85% and at 12% (red lamp lit), rendered from `overlays/tokens.svg`:
+
+![The token gauge at 85% and 12%](docs/screenshots/token-gauge.png)
 
 ## Installation
 
@@ -54,7 +61,13 @@ claude plugin install kitty-mod --marketplace giladmanor/kitty-mod
 ### Requirements
 
 - A terminal that supports the kitty graphics protocol: Ghostty or kitty.
-- `ffmpeg` (`brew install ffmpeg`) and `python3` on the `PATH`.
+- `ffmpeg` and `python3` on the `PATH`. For the token gauge, ffmpeg must be built with librsvg (SVG input); Homebrew's own build is not, so on macOS:
+  ```
+  brew tap homebrew-ffmpeg/ffmpeg
+  brew uninstall ffmpeg
+  brew install homebrew-ffmpeg/ffmpeg/ffmpeg --with-librsvg
+  ```
+  Without it the background works and the gauge reports once that ffmpeg has no SVG decoder.
 - Claude Code 2.1.353 or newer. Resizes are picked up in the fullscreen layout (the default outside tmux).
 
 ### Running from a clone
@@ -78,12 +91,15 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | `interval` | `15` | Seconds between images while cycling. |
 | `cycleCount` | `3` | How many images, from the start of the folder (by name), a plain `cycle backgrounds` goes through. `cycle backgrounds <folder>` uses all of that folder's images. |
 | `transition` | `fade` | How one image turns into the next: `none`, `fade`, or any name from `list transitions`. |
+| `gauge` | `true` | The token gauge in the top-right corner. Also `hide the gauge` / `show the gauge`. |
 
 The repository's `background-images/` folder holds sample photos; point `image`/`folder` at your own.
 
 ## How it works
 
 Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre, blurs and dims it, then stores the result as raw RGB (the newest prepared images are kept, up to 48 MB). It places that at the top-left cell, scaled to the whole window, at a z-index below −1,073,741,824, which draws it under the cells' own background colours: plain cells show the image, while the selection highlight and coloured rows draw over it. Each placement is one write: save the cursor, place, restore the cursor.
+
+The token gauge is a second image layer, between the background and the cells' backgrounds. The helper's `overlay` command fills in the SVG template, renders it with ffmpeg (librsvg, alpha un-premultiplied) to raw RGBA, eases numbers between the old and new values over a few frames, and places it at a pixel offset inside the top-right cell. The module redraws it on `session.measure`, which fires after every turn, and when the reset time's minute changes.
 
 A transition is a run of frames made by `ffmpeg`'s `xfade` filter (about 0.15 s to make 23 frames at 1600×1200), sent at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 

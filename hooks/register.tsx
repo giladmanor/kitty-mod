@@ -17,12 +17,21 @@ import type { EngineInterface, Register } from 'claude-code'
  *   "cycle backgrounds [<folder>] [recursively]", "shuffle backgrounds [<folder>]",
  *   "cycle every <n> seconds", "stop cycling", "dim/brighten the background",
  *   "background brightness <n>", "blur the background [more|less]", "unblur the background",
+ *   "hide the gauge", "show the gauge",
  *   "use the <name> transition" or "list transitions", handled here and not
  *   sent to the model. An unknown transition goes to the model, with a note
  *   asking it to add the transition to the helper and set it.
+ *
+ * The token gauge: an SVG template (`overlays/tokens.svg`) drawn in the top-right
+ * corner, over the background and under the text, showing how much of the
+ * five-hour token window is left (else of the context window) and the time to
+ * its reset. It moves after every turn (`session.measure`).
  */
 
 const PLUGIN = 'kitty-mod'
+const GAUGE_TEMPLATE = 'overlays/tokens.svg'
+const GAUGE_SIZE = 150
+const GAUGE_MARGIN = 50
 const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '.tiff']
 
 type Dollar = EngineInterface
@@ -36,6 +45,19 @@ type Settings = {
   interval: number
   cycleCount: number
   transition: string
+  gauge: boolean
+}
+
+type Gauge = {
+  level: number | null
+  resetsAt: string | null
+  // What is drawn now, `level|text`, so an unchanged reading draws nothing.
+  drawn: string | null
+  // Where the needle starts when nothing is drawn: the last level kept, else F.
+  from: number
+  timer: { cancel: () => void } | null
+  queue: Promise<unknown>
+  failed: boolean
 }
 
 type Runtime = {
@@ -48,6 +70,7 @@ type Runtime = {
   cycleSpec: CycleSpec | null
   // One helper run at a time, in order.
   queue: Promise<unknown>
+  gauge: Gauge
 }
 
 type CycleSpec = { images: string[]; index: number; where: string; shuffle?: boolean }
@@ -62,6 +85,7 @@ type Command =
   | { kind: 'transition'; name: string }
   | { kind: 'transitions' }
   | { kind: 'interval'; seconds: number }
+  | { kind: 'gauge'; on: boolean }
 
 export const register: Register = (on, options) => {
   const settings: Settings = {
@@ -75,9 +99,13 @@ export const register: Register = (on, options) => {
     cycleCount: Math.round(clamp(Number(options.cycleCount ?? 3), 2, 100)),
     transition:
       typeof options.transition === 'string' && options.transition.trim() !== '' ? options.transition.trim() : 'fade',
+    gauge: options.gauge !== false,
   }
 
-  const st: Runtime = { settings, current: null, lastSize: null, cycle: null, cycleSpec: null, queue: Promise.resolve() }
+  const st: Runtime = { settings, current: null, lastSize: null, cycle: null, cycleSpec: null,
+    queue: Promise.resolve(),
+    gauge: { level: null, resetsAt: null, drawn: null, from: 100, timer: null, queue: Promise.resolve(), failed: false },
+  }
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
@@ -89,6 +117,7 @@ export const register: Register = (on, options) => {
       if (saved !== null) {
         startCycle(st, $, saved)
       }
+      void startGauge(st, $).catch(error => report($, error))
       if (said.startsWith('showing ')) {
         st.current = said.slice('showing '.length)
         return
@@ -102,8 +131,16 @@ export const register: Register = (on, options) => {
     return started
   })
 
+  on('session.measure', ($, e, next) => {
+    if (st.settings.gauge) {
+      void updateGauge(st, $, e.context, e.rateLimits).catch(error => report($, error))
+    }
+    return next(e)
+  })
+
   on('session.end', async ($, e, next) => {
     stopCycle(st, $)
+    st.gauge.timer?.cancel()
     await run(st, $, ['clear']).catch(() => undefined)
     return next(e)
   })
@@ -220,6 +257,21 @@ export const register: Register = (on, options) => {
         }
       }
 
+      case 'gauge': {
+        if (settings.gauge === command.on) {
+          return { drop: `The token gauge is already ${command.on ? 'shown' : 'hidden'}.` }
+        }
+        settings.gauge = command.on
+        if (command.on) {
+          await startGauge(st, $).catch(error => report($, error))
+        } else {
+          st.gauge.timer?.cancel()
+          await overlay($, ['--clear']).catch(error => report($, error))
+        }
+        const saved = await saveOption($, 'gauge', command.on)
+        return { drop: `Token gauge ${command.on ? 'shown' : 'hidden'}${saved ? '' : ' (for this session; could not save it)'}.` }
+      }
+
       case 'transitions': {
         const names = lines(await tool($, ['transitions']))
         return { drop: `Transitions (now: ${settings.transition}): ${names.join(', ')}` }
@@ -297,7 +349,7 @@ function report($: Dollar, error: unknown): void {
 }
 
 /** Saves one of the mod's options, as the config menu would, so it stays. */
-async function saveOption($: Dollar, field: string, value: string | number): Promise<boolean> {
+async function saveOption($: Dollar, field: string, value: string | number | boolean): Promise<boolean> {
   const rows = await $.config.list()
   const row = rows.find(r => r.key.startsWith(PLUGIN) && r.key.endsWith(`.${field}`))
   if (row === undefined) {
@@ -389,6 +441,118 @@ function shuffled(images: string[], avoidFirst: string | null): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// The token gauge.
+
+type ContextReading = { percent?: number }
+type RateLimitReading = { kind: string; percentUsed: number; resetsAt?: string }
+
+/** Draws the gauge from the last reading kept, then from the session's usage now; ticks the reset time. */
+async function startGauge(st: Runtime, $: Dollar): Promise<void> {
+  st.gauge.timer?.cancel()
+  if (!st.settings.gauge) {
+    await overlay($, ['--clear']).catch(() => undefined)
+    return
+  }
+  const kept = await loadGauge($)
+  if (kept !== null) {
+    st.gauge.level = kept.level
+    st.gauge.resetsAt = kept.resetsAt
+    st.gauge.from = kept.level
+    // After a reload `refresh` has brought the last overlay back; after a session's end it was cleared.
+    const env = await $.process.hookEnv()
+    const onScreen = await $.fs.exists(`${env.CLAUDE_PLUGIN_DATA ?? `${$.plugin.root}/.cache`}/kitty/overlay.json`)
+    st.gauge.drawn = onScreen ? kept.drawn : null
+  }
+  const usage = await $.session.usage()
+  await updateGauge(st, $, usage.context, usage.rateLimits)
+  st.gauge.timer = $.clock.every(30_000, () => {
+    void drawGauge(st, $).catch(error => report($, error))
+  })
+}
+
+async function updateGauge(st: Runtime, $: Dollar, context: ContextReading, rateLimits: RateLimitReading[]): Promise<void> {
+  const window = rateLimits.find(limit => limit.kind === 'five_hour')
+  if (window !== undefined) {
+    st.gauge.level = Math.round(clamp(100 - window.percentUsed, 0, 100))
+    st.gauge.resetsAt = window.resetsAt ?? null
+  } else if (context.percent !== undefined) {
+    st.gauge.level = Math.round(clamp(100 - context.percent, 0, 100))
+    st.gauge.resetsAt = null
+  } else {
+    return // nothing measured yet
+  }
+  await drawGauge(st, $)
+}
+
+/** Renders the template when the level or the reset text changed; the needle eases from where it was. */
+async function drawGauge(st: Runtime, $: Dollar): Promise<void> {
+  const gauge = st.gauge
+  if (!st.settings.gauge || gauge.level === null || gauge.failed) {
+    return
+  }
+  const text = gauge.resetsAt === null ? '' : formatReset(Date.parse(gauge.resetsAt) - (await $.clock.now()))
+  const drawn = `${gauge.level}|${text}`
+  if (drawn === gauge.drawn) {
+    return
+  }
+  const before = gauge.drawn === null ? gauge.from : Number(gauge.drawn.split('|')[0])
+  gauge.drawn = drawn
+  const level = gauge.level
+  const job = gauge.queue.then(() =>
+    overlay($, [
+      `${$.plugin.root}/${GAUGE_TEMPLATE}`,
+      '--set', `level=${level}`, '--set', `reset=${text}`,
+      '--from', `level=${before}`,
+      '--seconds', String(level === before ? 0 : Math.min(3, 1 + Math.abs(level - before) / 25)),
+      '--size', String(GAUGE_SIZE), '--margin', String(GAUGE_MARGIN), '--corner', 'tr',
+    ]),
+  )
+  gauge.queue = job.catch(() => undefined)
+  try {
+    await job
+    await saveGauge($, { level, resetsAt: gauge.resetsAt, drawn })
+  } catch (error) {
+    // One message, not one every 30 s (an ffmpeg without librsvg, say); a reload tries again.
+    gauge.failed = true
+    gauge.drawn = null
+    throw error
+  }
+}
+
+function overlay($: Dollar, args: string[]): Promise<string> {
+  return helper($, ['overlay', ...args])
+}
+
+function formatReset(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return ''
+  }
+  const minutes = Math.ceil(ms / 60_000)
+  const hours = Math.floor(minutes / 60)
+  return hours > 0 ? `${hours}h ${minutes % 60}m` : `${minutes}m`
+}
+
+type KeptGauge = { level: number; resetsAt: string | null; drawn: string }
+
+async function gaugeFile($: Dollar): Promise<string> {
+  const env = await $.process.hookEnv()
+  return `${env.CLAUDE_PLUGIN_DATA ?? `${$.plugin.root}/.cache`}/kitty/gauge.json`
+}
+
+async function saveGauge($: Dollar, kept: KeptGauge): Promise<void> {
+  await $.fs.write(await gaugeFile($), JSON.stringify(kept))
+}
+
+async function loadGauge($: Dollar): Promise<KeptGauge | null> {
+  try {
+    const kept = JSON.parse(await $.fs.read(await gaugeFile($))) as KeptGauge
+    return typeof kept.level === 'number' && typeof kept.drawn === 'string' ? kept : null
+  } catch {
+    return null
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Prompts.
 
 const BACKGROUND = String.raw`(?:the\s+)?(?:background|wallpaper)(?:\s+image)?`
@@ -442,6 +606,11 @@ function parseCommand(text: string): Command | null {
     )
   ) {
     return { kind: 'random' }
+  }
+
+  const gauge = /^(?:please\s+)?(hide|show|remove|bring\s+back)\s+(?:the\s+)?(?:token\s+|fuel\s+)?gauge(?:\s+please)?$/i.exec(line)
+  if (gauge !== null) {
+    return { kind: 'gauge', on: /^(?:show|bring)/i.test(gauge[1]!) }
   }
 
   if (/^(?:list|show)\s+(?:the\s+)?(?:background\s+)?transitions$|^what\s+transitions\b/i.test(line)) {

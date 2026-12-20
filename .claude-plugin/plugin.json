@@ -1,6 +1,6 @@
 {
   "name": "kitty-mod",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a full-resolution background image, drawn with the kitty graphics protocol, with cross-fades.",
   "license": "MIT",
   "userConfig": {
@@ -51,6 +51,12 @@
       "title": "Transition",
       "description": "How one background turns into the next: fade (default), none, or any name from 'list transitions' (ffmpeg xfade transitions, plus custom ones in scripts/kitty_bg.py).",
       "default": "fade"
+    },
+    "gauge": {
+      "type": "boolean",
+      "title": "Token gauge",
+      "description": "A fuel gauge in the top-right corner, over the background and under the text: tokens left in the five-hour window (else in the context window), a red lamp below 20%, and the time to the reset. Also 'hide the gauge' / 'show the gauge'.",
+      "default": true
     }
   }
 }

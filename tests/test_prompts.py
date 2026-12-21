@@ -50,25 +50,30 @@ PASSED_ON = [
 ]
 
 
+def run_module(expression):
+    """Runs hooks/register.tsx under node and returns the JSON value of `expression`."""
+    with open(os.path.join(ROOT, 'hooks', 'register.tsx')) as f:
+        source = f.read()
+    source = source.replace("import type { EngineInterface, Register } from 'claude-code'", '')
+    source = source.replace('export const register', 'const register')
+    source += f'\nconsole.log(JSON.stringify({expression}))\n'
+    with tempfile.TemporaryDirectory() as folder:
+        path = os.path.join(folder, 'register.ts')
+        with open(path, 'w') as f:
+            f.write(source)
+        done = subprocess.run(['node', '--experimental-strip-types', '--no-warnings', path],
+                              capture_output=True, text=True, timeout=30)
+    if done.returncode != 0:
+        raise unittest.SkipTest(f'node could not run the module: {done.stderr.strip()[-200:]}')
+    return json.loads(done.stdout)
+
+
 @unittest.skipIf(shutil.which('node') is None, 'needs node')
 class Prompts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with open(os.path.join(ROOT, 'hooks', 'register.tsx')) as f:
-            source = f.read()
-        source = source.replace("import type { EngineInterface, Register } from 'claude-code'", '')
-        source = source.replace('export const register', 'const register')
         cases = json.dumps(list(TAKEN) + PASSED_ON)
-        source += f'\nconsole.log(JSON.stringify({cases}.map(t => parseCommand(t))))\n'
-        with tempfile.TemporaryDirectory() as folder:
-            path = os.path.join(folder, 'register.ts')
-            with open(path, 'w') as f:
-                f.write(source)
-            done = subprocess.run(['node', '--experimental-strip-types', '--no-warnings', path],
-                                  capture_output=True, text=True, timeout=30)
-        if done.returncode != 0:
-            raise unittest.SkipTest(f'node could not run the module: {done.stderr.strip()[-200:]}')
-        cls.results = dict(zip(list(TAKEN) + PASSED_ON, json.loads(done.stdout)))
+        cls.results = dict(zip(list(TAKEN) + PASSED_ON, run_module(f'{cases}.map(t => parseCommand(t))')))
 
     def test_commands_are_taken(self):
         for text, expected in TAKEN.items():
@@ -79,6 +84,49 @@ class Prompts(unittest.TestCase):
         for text in PASSED_ON:
             with self.subTest(text=text):
                 self.assertIsNone(self.results[text], f'"{text}" would be taken from the model')
+
+
+def gauges(*levels):
+    return [{'spec': {'label': label}, 'level': level} for label, level in zip(('Session', 'Weekly', 'Context'), levels)]
+
+
+@unittest.skipIf(shutil.which('node') is None, 'needs node')
+class Gauges(unittest.TestCase):
+    """Issue #2: the context gauge shows from the start; issue #1: "show the gauge" says why it cannot."""
+
+    @classmethod
+    def setUpClass(cls):
+        contexts = [
+            ({'percent': 42.4, 'tokens': 84800, 'window': 200000}, False),
+            ({'window': 200000}, False),          # session start: nothing measured
+            ({'window': 200000}, True),           # nothing new, a reading is shown
+            ({'tokens': 150000, 'window': 200000}, False),
+            ({'tokens': 10, 'window': 0}, False),
+        ]
+        statuses = [
+            {'gaugeError': 'no SVG renderer: install rsvg-convert (brew install librsvg)', 'gauges': gauges(None, None, 0)},
+            {'gaugeError': None, 'gauges': gauges(None, None, None)},
+            {'gaugeError': None, 'gauges': gauges(None, None, 0)},
+            {'gaugeError': None, 'gauges': gauges(80, 60, 0)},
+        ]
+        cls.contexts, cls.statuses = run_module(
+            f'[{json.dumps(contexts)}.map(([c, h]) => contextGauge(c, h)), {json.dumps(statuses)}.map(s => gaugeStatus(s))]')
+
+    def test_context_gauge_readings(self):
+        self.assertEqual(self.contexts, [
+            {'level': 42, 'info': '85k / 200k'},
+            {'level': 0, 'info': '—'},
+            None,
+            {'level': 75, 'info': '150k / 200k'},
+            {'level': 0, 'info': '—'},
+        ])
+
+    def test_show_the_gauge_says_why(self):
+        self.assertEqual(self.statuses[0],
+                         'The token gauges cannot render: no SVG renderer: install rsvg-convert (brew install librsvg)')
+        self.assertEqual(self.statuses[1], 'The token gauges are on. They show after the first reply.')
+        self.assertEqual(self.statuses[2], 'Token gauges shown (Session and Weekly after the first reply).')
+        self.assertEqual(self.statuses[3], 'Token gauges shown.')
 
 
 if __name__ == '__main__':

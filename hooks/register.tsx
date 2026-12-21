@@ -97,7 +97,9 @@ type Runtime = {
   gaugeTimer: { cancel: () => void } | null
   // One overlay render at a time, in order.
   gaugeQueue: Promise<unknown>
-  gaugeFailed: boolean
+  // Why the last gauge render failed (no SVG renderer, say): drawing stops until
+  // "show the gauge" or a reload tries again.
+  gaugeError: string | null
 }
 
 type CycleSpec = { images: string[]; index: number; where: string; shuffle?: boolean }
@@ -141,7 +143,7 @@ export const register: Register = (on, options) => {
     })),
     gaugeTimer: null,
     gaugeQueue: Promise.resolve(),
-    gaugeFailed: false,
+    gaugeError: null,
   }
 
   on('session.start', async ($, e, next) => {
@@ -154,7 +156,9 @@ export const register: Register = (on, options) => {
       if (saved !== null) {
         startCycle(st, $, saved)
       }
-      void startGauge(st, $).catch(error => report($, error))
+      void startGauge(st, $).catch(error =>
+        report($, `token gauges: ${errorText(error)} (then say "show the gauge" to try again)`),
+      )
       if (said.startsWith('showing ')) {
         st.current = said.slice('showing '.length)
         return
@@ -295,18 +299,28 @@ export const register: Register = (on, options) => {
       }
 
       case 'gauge': {
-        if (settings.gauge === command.on) {
-          return { drop: `The token gauges are already ${command.on ? 'shown' : 'hidden'}.` }
-        }
-        settings.gauge = command.on
-        if (command.on) {
-          await startGauge(st, $).catch(error => report($, error))
-        } else {
+        if (!command.on) {
+          if (!settings.gauge) {
+            return { drop: 'The token gauges are already hidden.' }
+          }
+          settings.gauge = false
           st.gaugeTimer?.cancel()
           await clearGauges($)
+          const saved = await saveOption($, 'gauge', false)
+          return { drop: `Token gauges hidden${saved ? '' : ' (for this session; could not save it)'}.` }
         }
-        const saved = await saveOption($, 'gauge', command.on)
-        return { drop: `Token gauges ${command.on ? 'shown' : 'hidden'}${saved ? '' : ' (for this session; could not save it)'}.` }
+        const wasOn = settings.gauge
+        if (wasOn && st.gaugeError === null && st.gauges.some(gauge => gauge.drawn !== null)) {
+          return { drop: 'The token gauges are already shown.' }
+        }
+        // Off, failed before (librsvg installed since?), or not drawn yet: (re)start them.
+        settings.gauge = true
+        st.gaugeError = null
+        await startGauge(st, $).catch(error => {
+          st.gaugeError ??= errorText(error)
+        })
+        const saved = wasOn || (await saveOption($, 'gauge', true))
+        return { drop: gaugeStatus(st) + (saved ? '' : ' (For this session; could not save it.)') }
       }
 
       case 'transitions': {
@@ -380,8 +394,12 @@ async function show(st: Runtime, $: Dollar, image: string, fade: number, transit
   return said
 }
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
 function report($: Dollar, error: unknown): void {
-  const message = error instanceof Error ? error.message : String(error)
+  const message = errorText(error)
   $.ui.toast(`${PLUGIN}: ${message}`)
   $.ui.log(`${PLUGIN}: ${message}`, { to: 'debug' })
 }
@@ -520,11 +538,12 @@ async function startGauge(st: Runtime, $: Dollar): Promise<void> {
 async function updateGauge(st: Runtime, $: Dollar, context: ContextReading, rateLimits: RateLimitReading[]): Promise<void> {
   for (const gauge of st.gauges) {
     if (gauge.spec.source === 'context') {
-      if (context.percent === undefined) {
-        continue // no response measured yet
+      const reading = contextGauge(context, gauge.level !== null)
+      if (reading === null) {
+        continue // nothing measured yet, and it shows the last reading
       }
-      gauge.level = Math.round(clamp(context.percent, 0, 100))
-      gauge.info = context.tokens === undefined ? '' : `${kilo(context.tokens)} / ${kilo(context.window)}`
+      gauge.level = reading.level
+      gauge.info = reading.info
     } else {
       const window = rateLimits.find(limit => limit.kind === gauge.spec.source)
       if (window === undefined) {
@@ -537,9 +556,37 @@ async function updateGauge(st: Runtime, $: Dollar, context: ContextReading, rate
   }
 }
 
+/**
+ * The context gauge's level and text. Before the first response is measured
+ * there is no percent: it is worked out from the tokens when they are known,
+ * else the gauge waits at empty ("—"), unless it already shows a reading.
+ */
+function contextGauge(context: ContextReading, hasReading: boolean): { level: number; info: string } | null {
+  const info = context.tokens === undefined ? '' : `${kilo(context.tokens)} / ${kilo(context.window)}`
+  if (context.percent !== undefined && Number.isFinite(context.percent)) {
+    return { level: Math.round(clamp(context.percent, 0, 100)), info }
+  }
+  if (context.tokens !== undefined && context.window > 0) {
+    return { level: Math.round(clamp((100 * context.tokens) / context.window, 0, 100)), info }
+  }
+  return hasReading ? null : { level: 0, info: '—' }
+}
+
+/** What "show the gauge" answers, after (re)starting the gauges. */
+function gaugeStatus(st: Runtime): string {
+  if (st.gaugeError !== null) {
+    return `The token gauges cannot render: ${st.gaugeError}`
+  }
+  if (st.gauges.every(gauge => gauge.level === null)) {
+    return 'The token gauges are on. They show after the first reply.'
+  }
+  const waiting = st.gauges.filter(gauge => gauge.level === null).map(gauge => gauge.spec.label)
+  return `Token gauges shown${waiting.length > 0 ? ` (${waiting.join(' and ')} after the first reply)` : ''}.`
+}
+
 /** Renders a gauge when its level or reset text changed; the needle eases from where it was. */
 async function drawGauge(st: Runtime, $: Dollar, gauge: Gauge): Promise<void> {
-  if (!st.settings.gauge || gauge.level === null || st.gaugeFailed) {
+  if (!st.settings.gauge || gauge.level === null || st.gaugeError !== null) {
     return
   }
   const text =
@@ -574,8 +621,9 @@ async function drawGauge(st: Runtime, $: Dollar, gauge: Gauge): Promise<void> {
     await job
     await saveGauges($, st.gauges)
   } catch (error) {
-    // One message, not one every 30 s (an ffmpeg without librsvg, say); a reload tries again.
-    st.gaugeFailed = true
+    // One message, not one every 30 s (an ffmpeg without librsvg, say); "show the gauge"
+    // or a reload tries again, and says why it failed.
+    st.gaugeError = errorText(error)
     gauge.drawn = null
     throw error
   }

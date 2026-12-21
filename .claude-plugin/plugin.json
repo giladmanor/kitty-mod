@@ -1,6 +1,6 @@
 {
   "name": "kitty-mod",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a full-resolution background image, drawn with the kitty graphics protocol, with cross-fades.",
   "license": "MIT",
   "userConfig": {

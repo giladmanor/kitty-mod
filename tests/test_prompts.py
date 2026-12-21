@@ -68,7 +68,7 @@ def run_module(expression):
         source = f.read()
     source = source.replace("import type { EngineInterface, Register } from 'claude-code'", '')
     source = source.replace('export const register', 'const register')
-    source += f'\nconsole.log(JSON.stringify({expression}))\n'
+    source += f'\nPromise.resolve({expression}).then(value => console.log(JSON.stringify(value)))\n'
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, 'register.ts')
         with open(path, 'w') as f:
@@ -180,6 +180,71 @@ class ProjectSetup(unittest.TestCase):
                          (100, 0, 'fade', True))
         self.assertEqual(len(settings['labelText']), 60)
         self.assertIsNone(self.applied[2][1])  # a cycle pointing past its images is dropped
+
+
+# A fake engine `$`: records the helper's commands, answers like it.
+FAKE_ENGINE = r'''
+(async () => {
+  const calls = []
+  const handlers = {}
+  const on = (name, a, b) => { handlers[name] = b ?? a }
+  const $ = {
+    plugin: { root: '/mod' },
+    process: {
+      hookEnv: async () => ({ CLAUDE_PID: '1', CLAUDE_PLUGIN_DATA: '/data' }),
+      run: async argv => {
+        if (argv[0] === 'git') return { exitCode: 0, stdout: '/r/repo\nmain\n', stderr: '' }
+        const cmd = argv.includes('--cache') ? argv.slice(argv.indexOf('--cache') + 2) : argv.slice(2)
+        calls.push(cmd[0] === 'overlay' ? `overlay ${cmd[cmd.indexOf('--slot') + 1]}${cmd.includes('--clear') ? ' clear' : ''}` : cmd[0])
+        return { exitCode: 0, stdout: cmd[0] === 'refresh' ? 'showing /img.jpg' : 'ok', stderr: '' }
+      },
+    },
+    clock: { sleep: async () => {}, every: () => ({ cancel() {} }), now: async () => 0 },
+    session: {
+      root: async () => '/r/repo',
+      usage: async () => ({ context: { percent: 40, tokens: 80000, window: 200000 },
+                            rateLimits: [{ kind: 'five_hour', percentUsed: 20 }, { kind: 'seven_day', percentUsed: 50 }] }),
+    },
+    fs: { read: async () => { throw new Error('none') }, write: async () => {}, exists: async () => false,
+          list: async () => [], remove: async () => {} },
+    config: { list: async () => [], set: async () => ({}) },
+    ui: { toast: () => {}, log: () => {} },
+  }
+  register(on, {})
+  const settle = () => new Promise(r => setTimeout(r, 50))
+  await handlers['session.start']($, {}, async () => ({}))
+  await settle()
+  const started = calls.splice(0)
+  await handlers['session.end']($, { reason: 'clear' }, async () => ({}))
+  await settle()
+  const cleared = calls.splice(0)
+  await handlers['session.end']($, { reason: 'logout' }, async () => ({}))
+  await settle()
+  return { started, cleared, ended: calls.splice(0) }
+})()
+'''
+
+
+@unittest.skipIf(shutil.which('node') is None, 'needs node')
+class ClearKeepsTheGraphics(unittest.TestCase):
+    """Issue #7: `/clear` (session.end, reason clear, and no session.start after it) draws everything again."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.calls = run_module(FAKE_ENGINE)
+
+    def test_start_draws_everything(self):
+        self.assertEqual(sorted(set(self.calls['started'])),
+                         ['adopt', 'overlay context', 'overlay label', 'overlay session', 'overlay weekly', 'refresh'])
+
+    def test_clear_redraws_and_wipes_nothing(self):
+        cleared = self.calls['cleared']
+        self.assertNotIn('clear', cleared)
+        self.assertEqual(cleared[0], 'refresh')  # the background again
+        self.assertEqual(sorted(cleared[1:]), ['overlay context', 'overlay label', 'overlay session', 'overlay weekly'])
+
+    def test_a_real_end_still_clears(self):
+        self.assertEqual(self.calls['ended'], ['clear'])
 
 
 @unittest.skipIf(shutil.which('node') is None, 'needs node')

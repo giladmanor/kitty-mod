@@ -41,6 +41,8 @@ const LABEL_HEIGHT = 80
 const LABEL_MARGIN = 110
 const LABEL_MARGIN_X = 40
 const LABEL_MAX = 60
+// After a `/clear`, wait this long for the screen to be redrawn before drawing again.
+const CLEAR_REDRAW_MS = 500
 
 type GaugeSpec = {
   slot: string
@@ -194,6 +196,12 @@ export const register: Register = (on, options) => {
   })
 
   on('session.end', async ($, e, next) => {
+    if (e.reason === 'clear') {
+      // `/clear` (issue #7): the conversation ends but the process goes on, and no
+      // session.start follows. Keep everything running and draw it all again.
+      void afterClear(st, $).catch(error => report($, error))
+      return next(e)
+    }
     // Stop the timers but keep the cycle and the setup: the next session here resumes them.
     st.cycle?.cancel()
     st.cycle = null
@@ -753,6 +761,33 @@ async function loadGauges($: Dollar): Promise<Record<string, KeptGauge>> {
 
 // ---------------------------------------------------------------------------
 // The directory's setup (issue #4) and the background label (issue #5).
+
+/**
+ * After a `/clear`: once the screen is redrawn, send the background again and
+ * redraw the gauges and the label in full (not only re-placed: a terminal may
+ * drop images when the screen is cleared). The new conversation's context is
+ * empty, so that needle eases back to C until the first reply is measured.
+ */
+async function afterClear(st: Runtime, $: Dollar): Promise<void> {
+  await $.clock.sleep(CLEAR_REDRAW_MS)
+  if (st.current !== null) {
+    await run(st, $, ['refresh'])
+  }
+  for (const gauge of st.gauges) {
+    if (gauge.drawn !== null) {
+      gauge.from = Number(gauge.drawn.split('|')[0])
+    }
+    gauge.drawn = null
+    if (gauge.spec.source === 'context') {
+      Object.assign(gauge, contextGauge({ window: 0 }, false))
+    }
+  }
+  for (const gauge of st.gauges) {
+    await drawGauge(st, $, gauge).catch(error => report($, error))
+  }
+  st.labelDrawn = null
+  await drawLabel(st, $)
+}
 
 /** At session start: the directory's own setup if it has one, else the last background shown anywhere. */
 async function restore(st: Runtime, $: Dollar): Promise<void> {

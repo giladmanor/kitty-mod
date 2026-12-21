@@ -111,7 +111,7 @@ The token gauges are a second image layer, between the background and the cells'
 
 A transition is a run of frames made by `ffmpeg`'s `xfade` filter and streamed from its stdout, each frame sent as it arrives, at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 
-The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the last image shown (else the starting image) when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the images when the session ends, and keeps the directory's setup, so the next session there brings it back.
+The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the last image shown (else the starting image) when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the images when the session ends, and keeps the directory's setup, so the next session there brings it back. `/clear` is not an end for the pictures: Claude Code ends the conversation but no new session start follows, so the mod keeps everything running (cycle, gauges, label) and, half a second later, sends the background again and redraws the gauges and the label; the context gauge goes back to empty.
 
 ## Tests
 

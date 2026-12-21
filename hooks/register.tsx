@@ -35,6 +35,12 @@ const PLUGIN = 'kitty-mod'
 const GAUGE_SIZE = 150
 const GAUGE_MARGIN = 50
 const GAUGE_GAP = 20
+// The background label: 360 x 80 px, bottom-right, above the prompt box.
+const LABEL_WIDTH = 360
+const LABEL_HEIGHT = 80
+const LABEL_MARGIN = 110
+const LABEL_MARGIN_X = 40
+const LABEL_MAX = 60
 
 type GaugeSpec = {
   slot: string
@@ -69,6 +75,23 @@ type Settings = {
   cycleCount: number
   transition: string
   gauge: boolean
+  label: boolean
+  // What the label says instead of the repo's name ('' for the name).
+  labelText: string
+}
+
+// A directory's last setup, kept in the data folder (`kitty/projects/`), so a
+// new or cleared session there opens with the same background and gauges.
+type ProjectSetup = {
+  root: string
+  image?: string
+  cycle?: CycleSpec | null
+  brightness?: number
+  blur?: number
+  transition?: string
+  gauge?: boolean
+  label?: boolean
+  labelText?: string
 }
 
 type Gauge = {
@@ -100,6 +123,10 @@ type Runtime = {
   // Why the last gauge render failed (no SVG renderer, say): drawing stops until
   // "show the gauge" or a reload tries again.
   gaugeError: string | null
+  // The session's project root, whose setup is kept; read at session start.
+  root: string | null
+  // What the label shows now, `name|branch`.
+  labelDrawn: string | null
 }
 
 type CycleSpec = { images: string[]; index: number; where: string; shuffle?: boolean }
@@ -115,6 +142,7 @@ type Command =
   | { kind: 'transitions' }
   | { kind: 'interval'; seconds: number }
   | { kind: 'gauge'; on: boolean }
+  | { kind: 'label'; on: boolean; text?: string }
 
 export const register: Register = (on, options) => {
   const settings: Settings = {
@@ -129,6 +157,8 @@ export const register: Register = (on, options) => {
     transition:
       typeof options.transition === 'string' && options.transition.trim() !== '' ? options.transition.trim() : 'fade',
     gauge: options.gauge !== false,
+    label: options.label !== false,
+    labelText: typeof options.labelText === 'string' ? options.labelText.trim().slice(0, LABEL_MAX) : '',
   }
 
   const st: Runtime = { settings, current: null, lastSize: null, cycle: null, cycleSpec: null,
@@ -144,31 +174,13 @@ export const register: Register = (on, options) => {
     gaugeTimer: null,
     gaugeQueue: Promise.resolve(),
     gaugeError: null,
+    root: null,
+    labelDrawn: null,
   }
 
   on('session.start', async ($, e, next) => {
     const started = await next(e)
-    void (async () => {
-      // A reload or a new session brings back the last image shown; the
-      // default only when there is none.
-      const said = await run(st, $, ['refresh'])
-      const saved = await loadCycle($)
-      if (saved !== null) {
-        startCycle(st, $, saved)
-      }
-      void startGauge(st, $).catch(error =>
-        report($, `token gauges: ${errorText(error)} (then say "show the gauge" to try again)`),
-      )
-      if (said.startsWith('showing ')) {
-        st.current = said.slice('showing '.length)
-        return
-      }
-      const image =
-        settings.image !== '' ? resolvePath($.plugin.root, settings.image) : await defaultImage($, settings)
-      if (image !== null) {
-        await show(st, $, image, 0)
-      }
-    })().catch(error => report($, error))
+    void restore(st, $).catch(error => report($, error))
     return started
   })
 
@@ -176,12 +188,17 @@ export const register: Register = (on, options) => {
     if (st.settings.gauge) {
       void updateGauge(st, $, e.context, e.rateLimits).catch(error => report($, error))
     }
+    // After a turn: the branch may have changed.
+    void drawLabel(st, $).catch(error => report($, error))
     return next(e)
   })
 
   on('session.end', async ($, e, next) => {
-    stopCycle(st, $)
+    // Stop the timers but keep the cycle and the setup: the next session here resumes them.
+    st.cycle?.cancel()
+    st.cycle = null
     st.gaugeTimer?.cancel()
+    st.labelDrawn = null
     await run(st, $, ['clear']).catch(() => undefined)
     return next(e)
   })
@@ -280,6 +297,7 @@ export const register: Register = (on, options) => {
         if (st.current !== null) {
           await show(st, $, st.current, Math.min(settings.fade, 0.6), 'fade').catch(error => report($, error))
         }
+        await saveProject(st, $)
         const saved = await saveOption($, field, value)
         return {
           drop: `Background ${field} ${value > before ? 'raised' : 'lowered'} to ${value}${field === 'brightness' ? '%' : ''}${saved ? '' : ' (for this session; could not save it)'}.`,
@@ -306,6 +324,7 @@ export const register: Register = (on, options) => {
           settings.gauge = false
           st.gaugeTimer?.cancel()
           await clearGauges($)
+          await saveProject(st, $)
           const saved = await saveOption($, 'gauge', false)
           return { drop: `Token gauges hidden${saved ? '' : ' (for this session; could not save it)'}.` }
         }
@@ -319,6 +338,7 @@ export const register: Register = (on, options) => {
         await startGauge(st, $).catch(error => {
           st.gaugeError ??= errorText(error)
         })
+        await saveProject(st, $)
         const saved = wasOn || (await saveOption($, 'gauge', true))
         return { drop: gaugeStatus(st) + (saved ? '' : ' (For this session; could not save it.)') }
       }
@@ -336,8 +356,33 @@ export const register: Register = (on, options) => {
           return next({ ...e, context: [...(e.context ?? []), newTransitionContext(command.name, names)] })
         }
         settings.transition = name
+        await saveProject(st, $)
         const saved = await saveOption($, 'transition', name)
         return { drop: `Background transition set to ${name}${saved ? '' : ' (for this session; could not save it)'}.` }
+      }
+
+      case 'label': {
+        const text = command.text === undefined ? settings.labelText : command.text.slice(0, LABEL_MAX)
+        if (settings.label === command.on && text === settings.labelText && (!command.on || st.labelDrawn !== null)) {
+          return { drop: `The background label is already ${command.on ? 'shown' : 'hidden'}.` }
+        }
+        const textChanged = text !== settings.labelText
+        settings.label = command.on
+        settings.labelText = text
+        st.labelDrawn = null
+        let said: string
+        if (command.on) {
+          said = await drawLabel(st, $)
+            .then(shown => `Background label: ${shown}.`)
+            .catch(error => `The background label cannot render: ${errorText(error)}`)
+        } else {
+          await overlay($, ['--slot', 'label', '--clear']).catch(() => undefined)
+          said = 'Background label hidden.'
+        }
+        await saveProject(st, $)
+        // Saved as the default for directories with no setup of their own (this reloads the mod).
+        const saved = (await saveOption($, 'label', command.on)) && (!textChanged || (await saveOption($, 'labelText', text)))
+        return { drop: said + (saved ? '' : ' (For this session; could not save it.)') }
       }
     }
   })
@@ -379,6 +424,7 @@ function run(st: Runtime, $: Dollar, args: string[]): Promise<string> {
 async function show(st: Runtime, $: Dollar, image: string, fade: number, transition?: string): Promise<string> {
   const said = await run(st, $, showArgs(st.settings, image, fade, transition))
   st.current = image
+  await saveProject(st, $)
   return said
 }
 
@@ -439,6 +485,7 @@ function startCycle(st: Runtime, $: Dollar, spec: CycleSpec): void {
   st.cycle?.cancel()
   st.cycleSpec = spec
   void saveCycle($, spec)
+  void saveProject(st, $)
   st.cycle = $.clock.every(st.settings.interval * 1000, () => {
     const current = st.cycleSpec
     if (current === null) {
@@ -463,6 +510,7 @@ function stopCycle(st: Runtime, $: Dollar): void {
   if (st.cycleSpec !== null) {
     st.cycleSpec = null
     void saveCycle($, null)
+    void saveProject(st, $)
   }
 }
 
@@ -483,10 +531,21 @@ async function saveCycle($: Dollar, spec: CycleSpec | null): Promise<void> {
 async function loadCycle($: Dollar): Promise<CycleSpec | null> {
   try {
     const spec = JSON.parse(await $.fs.read(await cycleFile($))) as CycleSpec
-    return Array.isArray(spec.images) && spec.images.length >= 2 && typeof spec.index === 'number' ? spec : null
+    return validCycle(spec) ? spec : null
   } catch {
     return null
   }
+}
+
+function validCycle(spec: CycleSpec): boolean {
+  return (
+    Array.isArray(spec.images) &&
+    spec.images.length >= 2 &&
+    spec.images.every(image => typeof image === 'string') &&
+    Number.isInteger(spec.index) &&
+    spec.index >= 0 &&
+    spec.index < spec.images.length
+  )
 }
 
 /** A random order; `avoidFirst` is not put first (so a new round does not repeat it). */
@@ -693,6 +752,169 @@ async function loadGauges($: Dollar): Promise<Record<string, KeptGauge>> {
 }
 
 // ---------------------------------------------------------------------------
+// The directory's setup (issue #4) and the background label (issue #5).
+
+/** At session start: the directory's own setup if it has one, else the last background shown anywhere. */
+async function restore(st: Runtime, $: Dollar): Promise<void> {
+  st.root = await $.session.root()
+  const setup = await loadProject($, st.root)
+  if (setup !== null) {
+    applyProject(st.settings, setup)
+  }
+  const cycle = setup !== null ? (setup.cycle ?? null) : await loadCycle($)
+  const own = setup === null ? undefined : (cycle?.images[cycle.index] ?? setup.image)
+  let shown = false
+  if (own !== undefined) {
+    // Bring back the overlays only, then this directory's image (no flash of another one).
+    await run(st, $, ['refresh', '--overlays-only']).catch(() => undefined)
+    shown = await show(st, $, own, 0).then(
+      () => true,
+      () => false, // moved or deleted since: fall back to the last image
+    )
+  }
+  if (!shown) {
+    const said = await run(st, $, ['refresh'])
+    if (said.startsWith('showing ')) {
+      st.current = said.slice('showing '.length)
+    } else {
+      const image =
+        st.settings.image !== '' ? resolvePath($.plugin.root, st.settings.image) : await defaultImage($, st.settings)
+      if (image !== null) {
+        await show(st, $, image, 0)
+      }
+    }
+  }
+  if (cycle !== null) {
+    startCycle(st, $, cycle)
+  }
+  void startGauge(st, $).catch(error =>
+    report($, `token gauges: ${errorText(error)} (then say "show the gauge" to try again)`),
+  )
+  st.labelDrawn = null
+  void drawLabel(st, $).catch(error => report($, `background label: ${errorText(error)}`))
+  // From its first session, a directory keeps its own setup.
+  await saveProject(st, $)
+}
+
+/** A file name for a directory: its name and a hash of its path ("kitty-mod-3f2a9c1b.json"). */
+function projectKey(root: string): string {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < root.length; i++) {
+    hash = Math.imul(hash ^ root.charCodeAt(i), 0x01000193) >>> 0
+  }
+  const name = basename(root.replace(/\/+$/, '')).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').slice(0, 40) || 'root'
+  return `${name}-${hash.toString(16).padStart(8, '0')}.json`
+}
+
+async function projectFile($: Dollar, root: string): Promise<string> {
+  const env = await $.process.hookEnv()
+  return `${env.CLAUDE_PLUGIN_DATA ?? `${$.plugin.root}/.cache`}/kitty/projects/${projectKey(root)}`
+}
+
+async function loadProject($: Dollar, root: string): Promise<ProjectSetup | null> {
+  try {
+    const setup = JSON.parse(await $.fs.read(await projectFile($, root))) as ProjectSetup
+    // A hash clash or a moved file: only the directory's own setup counts.
+    return typeof setup === 'object' && setup !== null && setup.root === root ? setup : null
+  } catch {
+    return null
+  }
+}
+
+/** Puts a kept setup's values into the settings, each checked as the options are. */
+function applyProject(settings: Settings, setup: ProjectSetup): void {
+  if (typeof setup.brightness === 'number' && Number.isFinite(setup.brightness)) {
+    settings.brightness = clamp(setup.brightness, 0, 100)
+  }
+  if (typeof setup.blur === 'number' && Number.isFinite(setup.blur)) {
+    settings.blur = clamp(setup.blur, 0, 50)
+  }
+  if (typeof setup.transition === 'string' && /^[a-z0-9_-]{1,40}$/i.test(setup.transition)) {
+    settings.transition = setup.transition
+  }
+  if (typeof setup.gauge === 'boolean') {
+    settings.gauge = setup.gauge
+  }
+  if (typeof setup.label === 'boolean') {
+    settings.label = setup.label
+  }
+  if (typeof setup.labelText === 'string') {
+    settings.labelText = setup.labelText.slice(0, LABEL_MAX)
+  }
+  if (setup.cycle !== undefined && setup.cycle !== null && !validCycle(setup.cycle)) {
+    setup.cycle = null
+  }
+}
+
+function projectSetup(st: Runtime, root: string): ProjectSetup {
+  const { brightness, blur, transition, gauge, label, labelText } = st.settings
+  return {
+    root,
+    ...(st.current !== null ? { image: st.current } : {}),
+    cycle: st.cycleSpec,
+    brightness,
+    blur,
+    transition,
+    gauge,
+    label,
+    labelText,
+  }
+}
+
+async function saveProject(st: Runtime, $: Dollar): Promise<void> {
+  if (st.root === null) {
+    return // before session start has read the directory
+  }
+  await $.fs
+    .write(await projectFile($, st.root), JSON.stringify(projectSetup(st, st.root), null, 1))
+    .catch(error => report($, `could not save this directory's setup: ${errorText(error)}`))
+}
+
+/** Draws the label (the repo's name, or the text set, and the git branch) when it changed; says what it shows. */
+async function drawLabel(st: Runtime, $: Dollar): Promise<string> {
+  if (!st.settings.label || st.root === null) {
+    return 'off'
+  }
+  const { name, branch } = await labelValues($, st.root, st.settings.labelText)
+  const drawn = `${name}|${branch}`
+  if (drawn === st.labelDrawn) {
+    return labelSays(name, branch)
+  }
+  st.labelDrawn = drawn
+  const job = st.gaugeQueue.then(() =>
+    overlay($, [
+      `${$.plugin.root}/overlays/label.svg`,
+      '--slot', 'label',
+      '--set', `name=${name}`, '--set', `branch=${branch}`,
+      '--size', String(LABEL_WIDTH), '--height', String(LABEL_HEIGHT),
+      '--margin', String(LABEL_MARGIN), '--margin-x', String(LABEL_MARGIN_X), '--corner', 'br',
+    ]),
+  )
+  st.gaugeQueue = job.catch(() => undefined)
+  try {
+    await job
+  } catch (error) {
+    st.labelDrawn = null
+    throw error
+  }
+  return labelSays(name, branch)
+}
+
+function labelSays(name: string, branch: string): string {
+  return branch === '' ? `"${name}"` : `"${name}" on ${branch}`
+}
+
+/** The repo's name (its git top folder, else the directory's) unless a text is set, and the branch ('' off git). */
+async function labelValues($: Dollar, root: string, text: string): Promise<{ name: string; branch: string }> {
+  const git = await $.process
+    .run(['git', '-C', root, 'rev-parse', '--show-toplevel', '--abbrev-ref', 'HEAD'], { timeoutMs: 5000 })
+    .catch(() => null)
+  const [top, head] = git !== null && git.exitCode === 0 ? lines(git.stdout) : []
+  const name = text !== '' ? text : basename((top ?? root).replace(/\/+$/, '')) || root
+  return { name: name.slice(0, LABEL_MAX), branch: head === undefined || head === 'HEAD' ? '' : head.slice(0, LABEL_MAX) }
+}
+
+// ---------------------------------------------------------------------------
 // Prompts.
 
 const BACKGROUND = String.raw`(?:the\s+)?(?:background|wallpaper)(?:\s+image)?`
@@ -755,6 +977,23 @@ function parseCommand(text: string): Command | null {
     )
   if (gauge !== null) {
     return { kind: 'gauge', on: /^(?:add|show|bring)/i.test(gauge[1]!) }
+  }
+
+  // The background label: "add kitty label", "hide the background watermark",
+  // "set the kitty label to Work", "reset the background label". "kitty" or
+  // "background" is needed: "remove the label" is someone's code.
+  const LABEL = String.raw`(?:the\s+)?(?:kitty|background)\s+(?:label|watermark)`
+  const label = new RegExp(String.raw`^(?:please\s+)?(add|hide|show|remove|bring\s+back)\s+${LABEL}(?:\s+please)?$`, 'i').exec(line)
+  if (label !== null) {
+    return { kind: 'label', on: /^(?:add|show|bring)/i.test(label[1]!) }
+  }
+  const labelText = new RegExp(String.raw`^(?:set|change)\s+${LABEL}(?:\s+text)?\s+to\s+(.+)$`, 'i').exec(text.trim())
+  if (labelText !== null) {
+    const value = unquote(labelText[1]!.trim()).replace(/[\u0000-\u001f\u007f]/g, '').trim()
+    return value === '' ? null : { kind: 'label', on: true, text: value }
+  }
+  if (new RegExp(String.raw`^reset\s+${LABEL}$`, 'i').test(line)) {
+    return { kind: 'label', on: true, text: '' }
   }
 
   if (/^(?:list|show)\s+(?:the\s+)?(?:background\s+)?transitions$|^what\s+transitions\b/i.test(line)) {

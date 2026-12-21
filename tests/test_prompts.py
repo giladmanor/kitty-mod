@@ -30,6 +30,12 @@ TAKEN = {
     'remove kitty token gauge': {'kind': 'gauge', 'on': False},
     'use the dissolve transition': {'kind': 'transition', 'name': 'dissolve'},
     'list transitions': {'kind': 'transitions'},
+    'add kitty label': {'kind': 'label', 'on': True},
+    'remove the background label': {'kind': 'label', 'on': False},
+    'hide the kitty watermark': {'kind': 'label', 'on': False},
+    'set the kitty label to "Client work"': {'kind': 'label', 'on': True, 'text': 'Client work'},
+    'change the background label to Notes v2.': {'kind': 'label', 'on': True, 'text': 'Notes v2.'},
+    'reset the kitty label': {'kind': 'label', 'on': True, 'text': ''},
 }
 
 PASSED_ON = [
@@ -48,6 +54,11 @@ PASSED_ON = [
     'list the transitions in the CSS file',
     'why does the wallpaper code crash?',
     'change background to $(rm -rf ~)',
+    'remove the label',
+    'add a label to the button',
+    'set the label to Submit',
+    'remove the watermark from the image',
+    'hide the label on mobile',
 ]
 
 
@@ -128,6 +139,47 @@ class Gauges(unittest.TestCase):
         self.assertEqual(self.statuses[1], 'The token gauges are on. They show after the first reply.')
         self.assertEqual(self.statuses[2], 'Token gauges shown (Session and Weekly after the first reply).')
         self.assertEqual(self.statuses[3], 'Token gauges shown.')
+
+
+@unittest.skipIf(shutil.which('node') is None, 'needs node')
+class ProjectSetup(unittest.TestCase):
+    """Issue #4: a directory's kept setup: its file name, and only checked values put back."""
+
+    @classmethod
+    def setUpClass(cls):
+        base = {'image': '', 'folder': 'f', 'brightness': 35, 'blur': 0, 'fade': 1.5, 'interval': 15,
+                'cycleCount': 3, 'transition': 'fade', 'gauge': True, 'label': True, 'labelText': ''}
+        setups = [
+            {'root': '/r', 'brightness': 60, 'blur': 12, 'transition': 'dissolve', 'gauge': False,
+             'label': False, 'labelText': 'Work'},
+            {'root': '/r', 'brightness': 1e9, 'blur': -5, 'transition': 'fade; rm -rf ~', 'gauge': 'yes',
+             'labelText': 'x' * 500},
+            {'root': '/r', 'cycle': {'images': ['/a.jpg', '/b.jpg'], 'index': 7, 'where': '/'}},
+        ]
+        roots = ['/Users/me/git/kitty-mod', '/Users/me/git/kitty-mod/', '/Users/me/other/kitty-mod', '/', '/a b/ÄÖ!']
+        cls.keys, cls.applied = run_module(
+            f'[{json.dumps(roots)}.map(projectKey), {json.dumps(setups)}.map(s => {{ const t = {json.dumps(base)}; '
+            f'applyProject(t, s); return [t, s.cycle ?? null] }})]')
+
+    def test_file_names(self):
+        same, slash, other, top, odd = self.keys
+        self.assertRegex(same, r'^kitty-mod-[0-9a-f]{8}\.json$')
+        self.assertNotEqual(same, other)  # same name, another directory
+        self.assertRegex(slash, r'^kitty-mod-[0-9a-f]{8}\.json$')
+        self.assertRegex(top, r'^root-[0-9a-f]{8}\.json$')
+        self.assertRegex(odd, r'^[a-z0-9._-]+-[0-9a-f]{8}\.json$')
+
+    def test_values_are_put_back(self):
+        settings, _ = self.applied[0]
+        self.assertEqual((settings['brightness'], settings['blur'], settings['transition'], settings['gauge'],
+                          settings['label'], settings['labelText']), (60, 12, 'dissolve', False, False, 'Work'))
+
+    def test_bad_values_are_checked(self):
+        settings, _ = self.applied[1]
+        self.assertEqual((settings['brightness'], settings['blur'], settings['transition'], settings['gauge']),
+                         (100, 0, 'fade', True))
+        self.assertEqual(len(settings['labelText']), 60)
+        self.assertIsNone(self.applied[2][1])  # a cycle pointing past its images is dropped
 
 
 @unittest.skipIf(shutil.which('node') is None, 'needs node')

@@ -7,6 +7,7 @@ writes, so nothing reaches the real terminal. Run: python3 -m unittest discover 
 import base64
 import fcntl
 import glob
+import json
 import os
 import re
 import shutil
@@ -356,6 +357,33 @@ class TerminalSafety(HelperTest):
         self.assert_clean(data)
         self.assertEqual([k.get(b'a') for k, _ in commands(data)], [b'p'])
 
+    def test_wide_label(self):
+        # Issue #5: a 360 x 80 overlay, bottom-right; the text is data (escaped), whatever it holds.
+        self.helper('overlay', os.path.join(TEMPLATES, 'label.svg'), '--slot', 'label',
+                    '--set', 'name=<b>&"x"</b>', '--set', 'branch=main', '--size', '360', '--height', '80',
+                    '--margin', '110', '--margin-x', '40', '--corner', 'br')
+        data = self.pty.take()
+        self.assert_clean(data)
+        self.assertEqual([k.get(b'a') for k, _ in commands(data)], [b'T'])
+        # 960 x 800 px in 120 x 40 cells of 8 x 20: x = 960 - 40 - 360 = 560 (col 70), y = 800 - 110 - 80 = 610.
+        self.assertIn(b'\x1b[31;71H', data)
+        self.assertEqual(commands(data)[0][0].get(b'Y'), b'10')
+        with open(os.path.join(self.cache, 'overlay-label.json')) as f:
+            self.assertEqual(json.load(f)['height'], 80)
+
+    def test_refresh_overlays_only(self):
+        # Issue #4: a directory's own image comes next, so the last one is not sent first.
+        folder = tempfile.mkdtemp(prefix='kitty-mod-img-')
+        self.addCleanup(shutil.rmtree, folder)
+        make_image(folder, 'a.png', 'color=c=blue:size=64x64')
+        self.helper('show', '--', os.path.join(folder, 'a.png'))
+        self.gauge()
+        self.pty.take()
+        self.helper('refresh', '--overlays-only')
+        self.assertEqual([k.get(b'a') for k, _ in commands(self.pty.take())], [b'p'])
+        self.helper('refresh')
+        self.assertIn(b'T', [k.get(b'a') for k, _ in commands(self.pty.take())])
+
 
 @unittest.skipUnless(HAS_FFMPEG and HAS_RSVG, 'needs ffmpeg and rsvg-convert')
 class InputSafety(HelperTest):
@@ -390,7 +418,7 @@ class InputSafety(HelperTest):
             shutil.rmtree(folder)
 
     def test_bad_names_and_numbers(self):
-        for args in (['--slot', '../x'], ['--slot', 'A B'], ['--set', 'a b=1'], ['--size', '100000'],
+        for args in (['--slot', '../x'], ['--slot', 'A B'], ['--set', 'a b=1'], ['--size', '100000'], ['--height', '5'],
                      ['--fps', '0'], ['--breathe', 'b', '--period', '-1']):
             with self.subTest(args=args):
                 done = self.helper('overlay', os.path.join(TEMPLATES, 'context.svg'), *args, check=False)

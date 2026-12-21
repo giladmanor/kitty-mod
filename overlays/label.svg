@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  kitty-mod overlay template: the background label, a subtle watermark.
+  Double-brace Python expressions are filled in by scripts/kitty_bg.py before rendering, with:
+    name    the label, e.g. the repo's name "kitty-mod" (or a text the user set)
+    branch  the git branch, e.g. "main" (may be empty)
+  Drawn 360 x 80 px, right-aligned: the name shrinks to fit (about 0.6 em a letter).
+-->
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="160" viewBox="0 0 720 160">
+  <defs>
+    <filter id="soft" x="-5%" y="-20%" width="110%" height="140%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="3"/>
+      <feOffset dx="0" dy="2" result="shade"/>
+      <feFlood flood-color="#000000" flood-opacity="0.35"/>
+      <feComposite in2="shade" operator="in"/>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#soft)" fill="#ffffff" fill-opacity="0.34"
+     font-family="Helvetica Neue, Helvetica, Arial, sans-serif" text-anchor="end">
+    <text x="712" y="{{ 84 if branch else 112 }}" font-size="{{ min(72, 700 / (0.6 * max(1, len(name)))) }}"
+          font-weight="800" letter-spacing="1">{{ name }}</text>
+    <text x="{{ 680 if branch else 712 }}" y="140" font-size="30" font-weight="500">{{ branch }}</text>
+    <!-- a branch mark right of the branch name -->
+    <g opacity="{{ 1 if branch else 0 }}" fill="none" stroke="#ffffff" stroke-opacity="0.34" stroke-width="3.5"
+       stroke-linecap="round" transform="translate(692 112)">
+      <circle cx="0" cy="4" r="4.5"/>
+      <circle cx="0" cy="28" r="4.5"/>
+      <circle cx="16" cy="10" r="4.5"/>
+      <line x1="0" y1="8.5" x2="0" y2="23.5"/>
+      <path d="M 16 14.5 C 16 22 6 20 2 24"/>
+    </g>
+  </g>
+</svg>

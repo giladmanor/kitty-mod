@@ -24,6 +24,10 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
 - **Token gauges** (available now): three gauges in the top-right corner (150×150 px each, 50 px from the top and right edges, 20 px apart), drawn over the background and under the text. "Session", in the corner, is a fuel gauge of how much of the five-hour token window is left; "Weekly", to its left, the seven-day window (both need a Claude subscription, which reports rate limits); each has a gold token coin beside its label. "Context", leftmost, is a temperature gauge of how full the context window is: the needle goes from C (empty) to H (full), it reads the size (`124k / 200k`), and past 75% its thermometer breathes red. It shows from the start of a session: the last reading, or empty ("—") until the first reply is measured. The needles ease from F towards E after every turn. On the fuel gauges, below 20% a red lamp lights, and each reads the time to its reset (`2h 14m`, `3d 6h`), updated every 30 seconds. If they cannot render (no `rsvg-convert`: `brew install librsvg`), `show the gauge` says why and tries again.
   - `add kitty tokens gauge` / `remove kitty token gauge` (or `show the gauge` / `hide the gauge`) switches both gauges and saves the choice in the `gauge` option, so it holds across reloads and new sessions
   - They are SVG templates, [`overlays/tokens.svg`](overlays/tokens.svg) and [`overlays/context.svg`](overlays/context.svg): double-brace Python expressions over `label`, `level` (0 to 100), `reset` / `info` and `breath` are filled in, then librsvg renders them. The expressions are a small, closed language (arithmetic, comparisons, `a if c else b`, and `mix`, `sin`, `cos`, `rad`, `min`, `max`, `round`, `abs`, `int`, `str`, `len`): no attributes, imports or other Python, so a template cannot run code. Edit the SVGs to restyle them. librsvg draws emoji in one colour, so coloured circle and square emoji (🟠🔴🟢…) in a label are tinted their own colour; the token coin is drawn in the SVG for that reason.
+- **Background label** (available now): a subtle watermark in the bottom-right corner, over the background and under the text: the repo's name in large letters and its git branch below, in white at about a third of full opacity. It follows the branch (checked after every turn) and is drawn from [`overlays/label.svg`](overlays/label.svg) (360×80 px, 110 px above the bottom edge, so it clears the prompt box).
+  - `add kitty label` / `remove kitty label` (or `show|hide the background label`, `… watermark`)
+  - `set the kitty label to <text>`: show your own text instead of the repo's name (up to 60 characters); `reset the kitty label` goes back to the name
+- **Remembered per directory** (available now): each directory (the session's project root) keeps its own setup: the background image, or the cycle and where it was, brightness, blur, transition, gauges on or off, and the label. A new session there, or one after `/clear` or a restart, opens with that setup. A directory that has none yet starts from the last setup used anywhere (and the options below), and keeps its own from then on. The setups are small JSON files in the mod's data folder (`kitty/projects/<name>-<hash>.json`), not in the repo, so nothing shows up in `git status`. Deleting one resets that directory.
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
 - **Pointer UI** (planned): clicks and mouse movement over an image, with sub-cell positions.
@@ -86,6 +90,10 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | `cycleCount` | `3` | How many images, from the start of the folder (by name), a plain `cycle backgrounds` goes through. `cycle backgrounds <folder>` uses all of that folder's images. |
 | `transition` | `fade` | How one image turns into the next: `none`, `fade`, or any name from `list transitions`. |
 | `gauge` | `true` | The session, weekly and context gauges in the top-right corner. Also `add kitty tokens gauge` / `remove kitty token gauge`. |
+| `label` | `true` | The background label (repo name and branch) in the bottom-right corner. Also `add kitty label` / `remove kitty label`. |
+| `labelText` | empty | What the label says instead of the repo's name. Also `set the kitty label to <text>`. |
+
+These options are the defaults. What you change by asking is also kept for the directory you are in, and a directory's kept setup wins over the options there.
 
 The repository's `background-images/` folder holds sample photos; point `image`/`folder` at your own.
 
@@ -99,7 +107,7 @@ The token gauges are a second image layer, between the background and the cells'
 
 A transition is a run of frames made by `ffmpeg`'s `xfade` filter and streamed from its stdout, each frame sent as it arrives, at 15 frames a second. Each frame takes over from the last under a second image id, so there is no blank frame in between.
 
-The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the last image shown (else the starting image) when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the image when the session ends.
+The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the last image shown (else the starting image) when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the images when the session ends, and keeps the directory's setup, so the next session there brings it back.
 
 ## Tests
 

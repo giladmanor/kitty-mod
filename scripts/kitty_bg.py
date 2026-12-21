@@ -16,10 +16,10 @@ prepared (scaled, dimmed) background stills and small JSON state.
 
 Usage:
   kitty_bg.py --pid PID --cache DIR show IMAGE [--brightness 35] [--blur 0] [--fade 1.5] [--transition fade] [--fps 15]
-  kitty_bg.py --pid PID --cache DIR refresh      # re-send the last image (and re-place overlays): a resize, a reload
+  kitty_bg.py --pid PID --cache DIR refresh [--overlays-only]   # re-send the last image (and re-place overlays): a resize, a reload
   kitty_bg.py --pid PID --cache DIR clear
   kitty_bg.py --pid PID --cache DIR overlay TEMPLATE.svg [--set k=v ...] [--from k=v ...] [--seconds 1.5]
-              [--slot NAME] [--size 150] [--margin 50] [--margin-x 50] [--corner tr]
+              [--slot NAME] [--size 150] [--height H] [--margin 50] [--margin-x 50] [--corner tr]
               [--breathe KEY [--period 2] [--loop-fps 8]]
                                                  # an SVG template over the background, under the text;
                                                  # --breathe keeps it playing, KEY going 0 -> 1 -> 0 each period
@@ -204,12 +204,14 @@ def background_keys(width, height, cols, rows, image_id):
     return f'a=T,f=24,s={width},v={height},i={image_id},p=1,c={cols},r={rows},C=1,z={Z_INDEX}'
 
 
-def overlay_spot(size, geometry, corner, margin, margin_x):
-    """The cell and pixel offset of a square overlay `margin_x` px from its side, `margin` from top/bottom."""
+def overlay_spot(size, geometry, corner, margin, margin_x, height=None):
+    """The cell and pixel offset of a `size` x `height` overlay (square by default) `margin_x` px from its side,
+    `margin` from top/bottom."""
     cols, rows, xpixels, ypixels = geometry
     cell_w, cell_h = max(1, xpixels // cols), max(1, ypixels // rows)
+    height = size if height is None else height
     x = margin_x if 'l' in corner else xpixels - margin_x - size
-    y = margin if 't' in corner else ypixels - margin - size
+    y = margin if 't' in corner else ypixels - margin - height
     x, y = max(0, x), max(0, y)
     col, row = min(cols - 1, x // cell_w), min(rows - 1, y // cell_h)
     return row, col, x - col * cell_w, y - row * cell_h
@@ -363,15 +365,16 @@ def parse_values(pairs):
     return values
 
 
-def render_svgs(svgs, size):
-    """Render SVG documents to images at `size` px, in order, as they finish: (data, kitty format) each.
+def render_svgs(svgs, size, height=None):
+    """Render SVG documents to images `size` px wide, `height` high (default square), in order: (data, format) each.
 
     rsvg-convert reads stdin and writes PNG to stdout: nothing touches the disk.
     Without it, an ffmpeg built with librsvg renders them through a temporary folder.
     """
+    height = size if height is None else height
     if shutil.which('rsvg-convert'):
         def one(svg):
-            done = subprocess.run(['rsvg-convert', '-w', str(size), '-h', str(size), '-f', 'png'],
+            done = subprocess.run(['rsvg-convert', '-w', str(size), '-h', str(height), '-f', 'png'],
                                   input=svg.encode(), capture_output=True, timeout=30)
             if done.returncode != 0 or not done.stdout:
                 raise RuntimeError(f'rsvg-convert failed: {done.stderr.decode().strip()[-200:]}')
@@ -386,20 +389,20 @@ def render_svgs(svgs, size):
         for index, svg in enumerate(svgs):
             with open(os.path.join(folder, f's{index:04d}.svg'), 'w') as f:
                 f.write(svg)
-        done = subprocess.run(['ffmpeg', '-loglevel', 'error', '-width', str(size), '-height', str(size),
+        done = subprocess.run(['ffmpeg', '-loglevel', 'error', '-width', str(size), '-height', str(height),
                                '-keep_ar', '0', '-i', os.path.join(folder, 's%04d.svg'),
                                # librsvg hands over premultiplied alpha; the terminal expects it straight.
                                '-vf', 'format=gbrap,unpremultiply=inplace=1,format=rgba',
                                '-f', 'rawvideo', '-pix_fmt', 'rgba', 'pipe:1'], capture_output=True)
         if done.returncode != 0:
             fail(f'ffmpeg failed: {done.stderr.decode().strip()[-200:]}')
-        frame = size * size * 4
+        frame = size * height * 4
         for i in range(0, len(done.stdout) - frame + 1, frame):
             yield done.stdout[i:i + frame], 32
 
 
-def image_keys(fmt, size):
-    return 'f=100' if fmt == 100 else f'f={fmt},s={size},v={size}'
+def image_keys(fmt, size, height=None):
+    return 'f=100' if fmt == 100 else f'f={fmt},s={size},v={size if height is None else height}'
 
 
 # ---------------------------------------------------------------------------
@@ -484,7 +487,8 @@ def loop_command(args, tty, cache):
                 size_now = window_size(tty)
                 if size_now != geometry:
                     geometry = size_now
-                    spot = overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'])
+                    spot = overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'],
+                                       state.get('height'))
                 term.write(at_cell(spot[0], spot[1], apc(f'a=p,{overlay_place_keys(spot, frame)}') +
                                    delete(previous, free=False)))
                 previous = frame
@@ -510,8 +514,9 @@ def overlay_command(args, tty, cache):
         return
     if not args.template or not os.path.isfile(args.template):
         fail(f'no such overlay template: {args.template}')
-    if not 16 <= args.size <= 1024:
-        fail('--size must be 16 to 1024')
+    height = args.size if args.height is None else args.height
+    if not (16 <= args.size <= 1024 and 16 <= height <= 1024):
+        fail('--size and --height must be 16 to 1024')
     with open(args.template) as f:
         template = f.read()
     ids = slot_ids(cache, args.slot)
@@ -534,32 +539,32 @@ def overlay_command(args, tty, cache):
 
     margin_x = args.margin if args.margin_x is None else args.margin_x
     geometry = window_size(tty)
-    spot = overlay_spot(args.size, geometry, args.corner, args.margin, margin_x)
+    spot = overlay_spot(args.size, geometry, args.corner, args.margin, margin_x, height)
     term = Terminal(tty)
     previous = state.get('id')
     old_loop = state.get('loop', {}).get('ids', [])
     try:
         interval = args.seconds / count if count > 1 else 0
         start_time = time.monotonic()
-        for index, (data, fmt) in enumerate(render_svgs(svgs, args.size)):
+        for index, (data, fmt) in enumerate(render_svgs(svgs, args.size, height)):
             image_id = ids[1] if previous == ids[0] else ids[0]
             # The old frame (and a stopped loop's frames) go in the same write the new one lands in.
             drop = ''.join(delete(i) for i in ([previous] if previous is not None else []) + old_loop)
             old_loop = []
             term.write(at_cell(spot[0], spot[1],
-                               term.transmit(data, f'a=T,{image_keys(fmt, args.size)},{overlay_place_keys(spot, image_id)}')
+                               term.transmit(data, f'a=T,{image_keys(fmt, args.size, height)},{overlay_place_keys(spot, image_id)}')
                                + drop))
             previous = image_id
             delay = start_time + (index + 1) * interval - time.monotonic()
             if delay > 0 and index < count - 1:
                 time.sleep(delay)
-        new_state = {'size': args.size, 'corner': args.corner, 'margin': args.margin, 'margin_x': margin_x,
+        new_state = {'size': args.size, 'height': height, 'corner': args.corner, 'margin': args.margin, 'margin_x': margin_x,
                      'id': previous}
         if breath:
             # One breath, sent once (a=t: data only) to ids of its own; a process of its own places them in turn.
             loop_ids = ids[2:2 + breath]
-            for frame_id, (data, fmt) in zip(loop_ids, render_svgs(breaths, args.size)):
-                term.write(term.transmit(data, f'a=t,{image_keys(fmt, args.size)},i={frame_id}'))
+            for frame_id, (data, fmt) in zip(loop_ids, render_svgs(breaths, args.size, height)):
+                term.write(term.transmit(data, f'a=t,{image_keys(fmt, args.size, height)},i={frame_id}'))
             new_state['loop'] = {'ids': loop_ids, 'fps': args.loop_fps}
         write_json(state_path, new_state)
     finally:
@@ -584,7 +589,8 @@ def refresh_overlays(term, cache, geometry):
         if state.get('loop'):
             done = True  # its loop re-places it every frame, at the new size too
             continue
-        spot = overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'])
+        spot = overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'],
+                                       state.get('height'))
         term.write(at_cell(spot[0], spot[1], apc(f'a=p,{overlay_place_keys(spot, state["id"])}')))
         done = True
     return done
@@ -732,7 +738,9 @@ def main():
     show.add_argument('--fade', type=float, default=0)
     show.add_argument('--fps', type=float, default=15)
     show.add_argument('--transition', default='fade')
-    sub.add_parser('refresh')
+    refresh = sub.add_parser('refresh')
+    refresh.add_argument('--overlays-only', dest='overlays_only', action='store_true',
+                         help='re-place the overlays, not the background (a project shows its own image next)')
     sub.add_parser('clear')
     overlay = sub.add_parser('overlay')
     overlay.add_argument('template', nargs='?')
@@ -740,7 +748,8 @@ def main():
     overlay.add_argument('--from', dest='from_', action='append', default=[], metavar='KEY=VALUE')
     overlay.add_argument('--seconds', type=float, default=0)
     overlay.add_argument('--fps', type=float, default=12)
-    overlay.add_argument('--size', type=int, default=150)
+    overlay.add_argument('--size', type=int, default=150, help='width in px (and height, unless --height)')
+    overlay.add_argument('--height', type=int)
     overlay.add_argument('--slot', default='main', type=slot_name)
     overlay.add_argument('--margin', type=int, default=50)
     overlay.add_argument('--margin-x', dest='margin_x', type=int)
@@ -790,7 +799,7 @@ def main():
             overlaid = refresh_overlays(term, args.cache, window_size(tty))
         finally:
             term.close()
-        if not state.get('image') or not os.path.isfile(state['image']):
+        if args.overlays_only or not state.get('image') or not os.path.isfile(state['image']):
             print('refreshed the overlays' if overlaid else 'nothing to refresh')
             return
         image, brightness, blur, fade = state['image'], state['brightness'], state.get('blur', 0), 0

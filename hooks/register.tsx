@@ -51,8 +51,8 @@ type GaugeSpec = {
 }
 
 const GAUGES: GaugeSpec[] = [
-  { slot: 'session', label: 'Session 🟠', template: 'overlays/tokens.svg', source: 'five_hour', position: 0 },
-  { slot: 'weekly', label: 'Weekly 🟠', template: 'overlays/tokens.svg', source: 'seven_day', position: 1 },
+  { slot: 'session', label: 'Session', template: 'overlays/tokens.svg', source: 'five_hour', position: 0 },
+  { slot: 'weekly', label: 'Weekly', template: 'overlays/tokens.svg', source: 'seven_day', position: 1 },
   { slot: 'context', label: 'Context', template: 'overlays/context.svg', source: 'context', position: 2, breatheAbove: 75 },
 ]
 const IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '.tiff']

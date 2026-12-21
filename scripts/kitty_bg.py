@@ -244,7 +244,7 @@ def mix(a, b, t):
 
 
 TEMPLATE_FUNCTIONS = {'mix': mix, 'sin': math.sin, 'cos': math.cos, 'rad': math.radians, 'min': min, 'max': max,
-                      'round': round, 'abs': abs, 'int': int, 'str': str}
+                      'round': round, 'abs': abs, 'int': int, 'str': str, 'len': len}
 MAX_TEXT = 1000  # longest text an expression may make
 
 

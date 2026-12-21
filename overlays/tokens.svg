@@ -2,7 +2,7 @@
 <!--
   kitty-mod overlay template: the token fuel gauge.
   Double-brace Python expressions are filled in by scripts/kitty_bg.py before rendering, with:
-    label  the caption, e.g. "Session 🟠" (coloured circle emoji are tinted)
+    label  the caption, e.g. "Session", drawn with a gold token coin to its right
     level  tokens left, 0 (E) to 100 (F)
     reset  time to the token reset, e.g. "2h 14m" (may be empty)
   The needle sweeps from -65 degrees (E) to +65 degrees (F) around the hub at (150, 165).
@@ -33,6 +33,15 @@
     <linearGradient id="glass" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0" stop-color="#ffffff" stop-opacity="0.16"/>
       <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <radialGradient id="coin" cx="0.38" cy="0.32" r="0.75">
+      <stop offset="0" stop-color="#fff1a8"/>
+      <stop offset="0.45" stop-color="#f5c542"/>
+      <stop offset="1" stop-color="#b07a12"/>
+    </radialGradient>
+    <linearGradient id="coinrim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffe27a"/>
+      <stop offset="1" stop-color="#8a5a00"/>
     </linearGradient>
   </defs>
 
@@ -66,8 +75,16 @@
   <g fill="#f2f2f2" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-weight="700" text-anchor="middle">
     <text x="66" y="156" font-size="30">E</text>
     <text x="234" y="156" font-size="30">F</text>
-    <text x="150" y="234" font-size="27">{{ label }}</text>
+    <text x="134" y="234" font-size="27">{{ label }}</text>
     <text x="150" y="264" font-size="21" font-weight="400" fill="#c8c8c8">{{ ('reset ' + reset) if reset else '' }}</text>
+  </g>
+
+  <!-- the token coin, right of the label (the label is about 15 px a letter, centred with the coin) -->
+  <g transform="translate({{ 156 + 7.5*len(label) }} 225)">
+    <circle r="14" fill="url(#coinrim)"/>
+    <circle r="11.5" fill="url(#coin)"/>
+    <circle r="9" fill="none" stroke="#a8740f" stroke-width="1.2" stroke-dasharray="1.6 1.6"/>
+    <text y="5.5" font-family="Helvetica Neue, Helvetica, Arial, sans-serif" font-size="15" font-weight="800" fill="#8a5a00" text-anchor="middle">T</text>
   </g>
 
   <!-- low-tokens lamp -->

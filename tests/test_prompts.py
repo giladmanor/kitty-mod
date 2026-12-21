@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -127,6 +128,25 @@ class Gauges(unittest.TestCase):
         self.assertEqual(self.statuses[1], 'The token gauges are on. They show after the first reply.')
         self.assertEqual(self.statuses[2], 'Token gauges shown (Session and Weekly after the first reply).')
         self.assertEqual(self.statuses[3], 'Token gauges shown.')
+
+
+@unittest.skipIf(shutil.which('node') is None, 'needs node')
+class HelperArguments(unittest.TestCase):
+    """Issue #3: the module's `show` arguments must parse in the helper (they did not in 0.7.0)."""
+
+    def test_show_arguments_parse(self):
+        settings = {'brightness': 35, 'blur': 6, 'transition': 'fade'}
+        images = ['/no/such/dir/sea.jpg', '/no/such/dir/-x.jpg', '/no/such/dir/a b.png']
+        calls = run_module(f'{json.dumps(images)}.map(i => showArgs({json.dumps(settings)}, i, 1.5))')
+        helper = os.path.join(ROOT, 'scripts', 'kitty_bg.py')
+        cache = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cache, True)
+        for image, args in zip(images, calls):
+            with self.subTest(image=image):
+                done = subprocess.run([sys.executable, helper, '--pid', str(os.getpid()), '--cache', cache,
+                                       '--tty', os.devnull, *args], capture_output=True, text=True, timeout=30)
+                # Parsed, and the image is the one given: it fails only because the file is not there.
+                self.assertEqual(done.stdout.strip() or done.stderr.strip().splitlines()[-1], f'no such image: {image}')
 
 
 if __name__ == '__main__':

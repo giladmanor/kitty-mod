@@ -377,21 +377,27 @@ function run(st: Runtime, $: Dollar, args: string[]): Promise<string> {
 }
 
 async function show(st: Runtime, $: Dollar, image: string, fade: number, transition?: string): Promise<string> {
-  const said = await run(st, $, [
+  const said = await run(st, $, showArgs(st.settings, image, fade, transition))
+  st.current = image
+  return said
+}
+
+/** The helper's `show` arguments (tests/test_prompts.py runs them through the helper's parser). */
+function showArgs(settings: Settings, image: string, fade: number, transition?: string): string[] {
+  return [
     'show',
-    String(st.settings.brightness),
+    '--brightness',
+    String(settings.brightness),
     '--blur',
-    String(st.settings.blur),
+    String(settings.blur),
     '--fade',
     String(fade),
     '--transition',
-    transition ?? st.settings.transition,
+    transition ?? settings.transition,
     // The path last, after `--`: a name starting with "-" is still a path.
     '--',
     image,
-  ])
-  st.current = image
-  return said
+  ]
 }
 
 function errorText(error: unknown): string {

@@ -26,6 +26,7 @@ Usage:
   kitty_bg.py --pid PID --cache DIR overlay --slot NAME --clear
   kitty_bg.py transitions                        # the transition names, one per line
   kitty_bg.py list DIR [--recursive]             # the images in DIR, one absolute path per line
+  kitty_bg.py adopt ROOT DEST                    # copy images added to earlier versions' folders into DEST
 
 Overlay templates are SVG with double-brace expressions over the --set values
 (numbers or text; numbers in both --from and --set are animated). The
@@ -684,6 +685,46 @@ def list_images(folder, recursive):
     return found
 
 
+def adopt_images(root, dest):
+    """Copy the images a person added to an earlier version's folder (issue #6) into `dest`, which updates keep.
+
+    An installed mod lives in a folder per version (.../kitty-mod/<version>/); an update makes a new one,
+    so images saved into the old `background-images/` (or the mod's own folder) would be left behind.
+    Looks only at sibling folders that are this mod (their plugin.json says so), takes only image files
+    the mod did not ship (not in this version's `background-images/`), and never overwrites or deletes.
+    """
+    root = os.path.realpath(root)
+    shipped = set(os.listdir(os.path.join(root, 'background-images'))) if os.path.isdir(
+        os.path.join(root, 'background-images')) else set()
+    parent = os.path.dirname(root)
+    copied = []
+    for name in sorted(os.listdir(parent)) if os.path.isdir(parent) else []:
+        old = os.path.join(parent, name)
+        if os.path.realpath(old) == root or os.path.islink(old) or not os.path.isdir(old):
+            continue
+        try:
+            with open(os.path.join(old, '.claude-plugin', 'plugin.json')) as f:
+                if json.load(f).get('name') != 'kitty-mod':
+                    continue
+        except (OSError, ValueError, AttributeError):
+            continue
+        for folder in (os.path.join(old, 'background-images'), old):
+            if not os.path.isdir(folder):
+                continue
+            for file in sorted(os.listdir(folder)):
+                path = os.path.join(folder, file)
+                if (file in shipped or not file.lower().endswith(IMAGE_EXTENSIONS) or file.startswith('.')
+                        or os.path.islink(path) or not os.path.isfile(path)):
+                    continue
+                target = os.path.join(dest, file)
+                if os.path.exists(target):
+                    continue
+                os.makedirs(dest, exist_ok=True)
+                shutil.copy2(path, target)
+                copied.append(target)
+    return copied
+
+
 def prune(cache, keep):
     """Keep the newest prepared images (a few MB each) within CACHE_BYTES and drop the rest, and older versions' files."""
     images = sorted(glob.glob(os.path.join(cache, 'img-*.rgb')), key=os.path.getmtime, reverse=True)
@@ -717,6 +758,15 @@ def main():
     if sys.argv[1:2] == ['transitions']:
         print('\n'.join(TRANSITIONS))
         return
+    if sys.argv[1:2] == ['adopt']:
+        adopter = argparse.ArgumentParser()
+        adopter.add_argument('command')
+        adopter.add_argument('root', help="the mod's folder (this version's)")
+        adopter.add_argument('dest', help='where the images go: the data folder, which updates keep')
+        options = adopter.parse_args()
+        print('\n'.join(adopt_images(options.root, options.dest)))
+        return
+
     if sys.argv[1:2] == ['list']:
         lister = argparse.ArgumentParser()
         lister.add_argument('command')

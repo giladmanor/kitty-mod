@@ -82,7 +82,7 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `image` | empty | The starting background image, absolute or relative to the mod's folder. Empty: the first image in the mod's folder, else the first in the images folder. |
-| `folder` | `background-images` | Folder of images for "random" and "cycle backgrounds", absolute or relative to the mod's folder. |
+| `folder` | `background-images` | Folder of images for "random" and "cycle backgrounds". An absolute path is used as is. A relative one is two folders: your own in the mod's data folder, then the samples shipped with the mod. |
 | `brightness` | `35` | Background brightness, 0 to 100. Lower keeps text easier to read. |
 | `blur` | `0` | Gaussian blur on the background, 0 (none) to 50. A little blur keeps a busy photo from competing with the text. |
 | `fade` | `1.5` | Cross-fade duration in seconds; `0` switches at once. |
@@ -95,7 +95,11 @@ The mod's options appear in Claude Code's config menu (`/config`), or under `plu
 
 These options are the defaults. What you change by asking is also kept for the directory you are in, and a directory's kept setup wins over the options there.
 
-The repository's `background-images/` folder holds sample photos; point `image`/`folder` at your own.
+### Your own images
+
+Put them in the mod's **data folder**, not in the mod's install folder: `~/.claude/plugins/data/kitty-mod-<marketplace>/background-images/` (for the marketplace install, `~/.claude/plugins/data/kitty-mod-kitty-mod/background-images/`). Claude Code keeps that folder across updates. An update installs the mod into a new folder for each version, so images added to the install folder's `background-images/` would be left behind in the old version. With the default `folder`, random picks and cycles use your images first, then the shipped samples (`background-images/` in this repo). You can also point `folder` at any folder of your own with an absolute path.
+
+Images already added to an earlier version's folder are carried over: at session start the mod copies every image it finds in an older version's `background-images/` (or its top folder) that it did not ship into your data folder, and says how many. It only copies; it never deletes or overwrites. A saved setup or cycle that pointed at the old folder finds the same file names in the new folders. If Claude Code has already removed the old version's folder, those images are gone from there; restore them into the data folder.
 
 ## How it works
 

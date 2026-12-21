@@ -1,6 +1,6 @@
 {
   "name": "kitty-mod",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Images, video and pointer-driven UI in the Claude Code terminal: starting with a full-resolution background image, drawn with the kitty graphics protocol, with cross-fades.",
   "license": "MIT",
   "userConfig": {
@@ -13,7 +13,7 @@
     "folder": {
       "type": "string",
       "title": "Images folder",
-      "description": "Folder of background images for 'random' and 'cycle backgrounds' (absolute, or relative to the mod's folder).",
+      "description": "Folder of images for 'random' and 'cycle backgrounds'. Absolute: used as is. Relative (the default): your own images in the mod's data folder (kept across updates), then the samples shipped with the mod.",
       "default": "background-images"
     },
     "brightness": {

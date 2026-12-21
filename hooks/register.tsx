@@ -245,7 +245,7 @@ export const register: Register = (on, options) => {
         const choices = images.filter(image => image !== st.current)
         const image = choices[Math.floor(Math.random() * choices.length)]
         if (image === undefined) {
-          return { drop: `No other images in ${folderPath($, settings)}` }
+          return { drop: `No other images in ${(await imageFolders($, settings)).join(' or ')}` }
         }
         void show(st, $, image, settings.fade).catch(error => report($, error))
         return { drop: `Changing the background to ${basename(image)}` }
@@ -261,7 +261,7 @@ export const register: Register = (on, options) => {
         if (command.folder === null && !command.shuffle) {
           images = images.slice(0, settings.cycleCount)
         }
-        const where = command.folder ?? folderPath($, settings)
+        const where = command.folder ?? (await imageFolders($, settings)).join(' and ')
         if (images.length < 2) {
           return { drop: `Need at least two images in ${where} to cycle` }
         }
@@ -757,12 +757,14 @@ async function loadGauges($: Dollar): Promise<Record<string, KeptGauge>> {
 /** At session start: the directory's own setup if it has one, else the last background shown anywhere. */
 async function restore(st: Runtime, $: Dollar): Promise<void> {
   st.root = await $.session.root()
+  await adoptImages($, st.settings).catch(error => report($, error))
   const setup = await loadProject($, st.root)
   if (setup !== null) {
     applyProject(st.settings, setup)
   }
-  const cycle = setup !== null ? (setup.cycle ?? null) : await loadCycle($)
-  const own = setup === null ? undefined : (cycle?.images[cycle.index] ?? setup.image)
+  const cycle = await relocateCycle($, st.settings, setup !== null ? (setup.cycle ?? null) : await loadCycle($))
+  const kept = setup?.image === undefined ? undefined : ((await findImage($, st.settings, setup.image)) ?? undefined)
+  const own = setup === null ? undefined : (cycle?.images[cycle.index] ?? kept)
   let shown = false
   if (own !== undefined) {
     // Bring back the overlays only, then this directory's image (no flash of another one).
@@ -794,6 +796,26 @@ async function restore(st: Runtime, $: Dollar): Promise<void> {
   void drawLabel(st, $).catch(error => report($, `background label: ${errorText(error)}`))
   // From its first session, a directory keeps its own setup.
   await saveProject(st, $)
+}
+
+/** A kept cycle with its images found again after an update moved them; null when fewer than two are left. */
+async function relocateCycle($: Dollar, settings: Settings, cycle: CycleSpec | null): Promise<CycleSpec | null> {
+  if (cycle === null) {
+    return null
+  }
+  const current = cycle.images[cycle.index]
+  const images: string[] = []
+  for (const image of cycle.images) {
+    const found = await findImage($, settings, image)
+    if (found !== null) {
+      images.push(found)
+    }
+  }
+  if (images.length < 2) {
+    return null
+  }
+  const found = current === undefined ? null : await findImage($, settings, current)
+  return { ...cycle, images, index: Math.max(0, found === null ? 0 : images.indexOf(found)) }
 }
 
 /** A file name for a directory: its name and a hash of its path ("kitty-mod-3f2a9c1b.json"). */
@@ -1077,18 +1099,69 @@ function unquote(text: string): string {
   return text.replace(/^["'`](.*)["'`]$/, '$1')
 }
 
-function folderPath($: Dollar, settings: Settings): string {
-  return resolvePath($.plugin.root, settings.folder)
+async function dataFolder($: Dollar): Promise<string> {
+  const env = await $.process.hookEnv()
+  return env.CLAUDE_PLUGIN_DATA ?? `${$.plugin.root}/.cache`
 }
 
+/**
+ * Where the images are. A relative `folder` (the default, `background-images`) is
+ * two folders: the person's own in the data folder, which updates keep (issue #6),
+ * then the samples shipped with the mod, in its folder for this version.
+ */
+async function imageFolders($: Dollar, settings: Settings): Promise<string[]> {
+  if (settings.folder.startsWith('/') || settings.folder.startsWith('~')) {
+    return [settings.folder]
+  }
+  return [`${await dataFolder($)}/${settings.folder}`, `${$.plugin.root}/${settings.folder}`]
+}
+
+/** The images of the folders, the person's first, by name; a name in both is the person's. */
 async function listImages($: Dollar, settings: Settings): Promise<string[]> {
-  const folder = folderPath($, settings)
-  const entries = await $.fs.list(folder).catch(() => [])
-  return entries
-    .filter(entry => entry.kind === 'file' && isImage(entry.name))
-    .map(entry => entry.name)
-    .sort((a, b) => a.localeCompare(b))
-    .map(name => `${folder}/${name}`)
+  const seen = new Set<string>()
+  const images: string[] = []
+  for (const folder of await imageFolders($, settings)) {
+    const entries = await $.fs.list(folder).catch(() => [])
+    for (const name of entries
+      .filter(entry => entry.kind === 'file' && isImage(entry.name))
+      .map(entry => entry.name)
+      .sort((a, b) => a.localeCompare(b))) {
+      if (!seen.has(name)) {
+        seen.add(name)
+        images.push(`${folder}/${name}`)
+      }
+    }
+  }
+  return images
+}
+
+/**
+ * An image kept by path (a setup, a cycle) that is gone, as an update moves the
+ * mod's folder: the same name in the image folders, else null.
+ */
+async function findImage($: Dollar, settings: Settings, path: string): Promise<string | null> {
+  if (await $.fs.exists(path).catch(() => false)) {
+    return path
+  }
+  for (const folder of await imageFolders($, settings)) {
+    const moved = `${folder}/${basename(path)}`
+    if (await $.fs.exists(moved).catch(() => false)) {
+      return moved
+    }
+  }
+  return null
+}
+
+/** Copies images left in an earlier version's folder into the person's folder; says how many. */
+async function adoptImages($: Dollar, settings: Settings): Promise<void> {
+  const [own] = await imageFolders($, settings)
+  if (own === undefined || !own.startsWith(await dataFolder($))) {
+    return // a folder of the person's choosing: nothing to carry over
+  }
+  const copied = lines(await tool($, ['adopt', $.plugin.root, own]))
+  if (copied.length > 0) {
+    $.ui.toast(`${PLUGIN}: kept ${copied.length} image${copied.length === 1 ? '' : 's'} from an earlier version in ${own}`)
+  }
 }
 
 /** The first image in the mod's folder, else the first in the images folder. */

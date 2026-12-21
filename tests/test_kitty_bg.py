@@ -385,6 +385,59 @@ class TerminalSafety(HelperTest):
         self.assertIn(b'T', [k.get(b'a') for k, _ in commands(self.pty.take())])
 
 
+class AdoptImages(unittest.TestCase):
+    """Issue #6: images added to an earlier version's folder are copied to the data folder, and nothing else."""
+
+    def setUp(self):
+        self.base = tempfile.mkdtemp(prefix='kitty-mod-adopt-')
+        self.addCleanup(shutil.rmtree, self.base)
+
+    def version(self, name, files, plugin='kitty-mod'):
+        root = os.path.join(self.base, 'cache', name)
+        os.makedirs(os.path.join(root, 'background-images'))
+        os.makedirs(os.path.join(root, '.claude-plugin'))
+        with open(os.path.join(root, '.claude-plugin', 'plugin.json'), 'w') as f:
+            json.dump({'name': plugin}, f)
+        for file, data in files.items():
+            with open(os.path.join(root, file), 'w') as f:
+                f.write(data)
+        return root
+
+    def adopt(self, root, dest):
+        done = subprocess.run([sys.executable, SCRIPT, 'adopt', root, dest], capture_output=True, text=True, timeout=30)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return [line for line in done.stdout.splitlines() if line]
+
+    def test_only_added_images_are_copied(self):
+        old = self.version('0.7.0', {'background-images/sample.jpg': 'old sample', 'background-images/mine.jpg': 'mine',
+                                     'background-images/notes.txt': 'x', 'mine-too.png': 'root image'})
+        os.symlink('/etc/hosts', os.path.join(old, 'background-images', 'link.jpg'))
+        self.version('0.1.0', {'background-images/stranger.jpg': 'x'}, plugin='another-mod')
+        new = self.version('0.8.0', {'background-images/sample.jpg': 'new sample'})
+        dest = os.path.join(self.base, 'data', 'background-images')
+        copied = self.adopt(new, dest)
+        self.assertEqual(sorted(map(os.path.basename, copied)), ['mine-too.png', 'mine.jpg'])
+        self.assertEqual(sorted(os.listdir(dest)), ['mine-too.png', 'mine.jpg'])
+        with open(os.path.join(dest, 'mine.jpg')) as f:
+            self.assertEqual(f.read(), 'mine')
+        # Again: nothing new; and an image already there is never overwritten.
+        with open(os.path.join(dest, 'mine.jpg'), 'w') as f:
+            f.write('edited')
+        self.assertEqual(self.adopt(new, dest), [])
+        with open(os.path.join(dest, 'mine.jpg')) as f:
+            self.assertEqual(f.read(), 'edited')
+        self.assertTrue(os.path.exists(os.path.join(old, 'background-images', 'mine.jpg')))  # moved nothing
+
+    def test_a_clone_copies_nothing(self):
+        # Run from a clone (--plugin-dir), the siblings are other projects: none says it is this mod.
+        new = self.version('kitty-mod', {})
+        other = os.path.join(self.base, 'cache', 'website')
+        os.makedirs(os.path.join(other, 'background-images'))
+        with open(os.path.join(other, 'background-images', 'hero.jpg'), 'w') as f:
+            f.write('x')
+        self.assertEqual(self.adopt(new, os.path.join(self.base, 'dest')), [])
+
+
 @unittest.skipUnless(HAS_FFMPEG and HAS_RSVG, 'needs ffmpeg and rsvg-convert')
 class InputSafety(HelperTest):
     """Bad input fails cleanly, writes nothing to the terminal, and runs nothing it should not."""

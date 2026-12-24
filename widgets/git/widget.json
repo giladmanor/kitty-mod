@@ -1,0 +1,8 @@
+{
+  "title": "Git status",
+  "description": "Changes and recent commits",
+  "width": 360,
+  "height": 160,
+  "every": 30,
+  "command": ["python3", "widget.py"]
+}

@@ -104,6 +104,9 @@ class HelperTest(unittest.TestCase):
     def setUp(self):
         self.pty = Pty()
         self.cache = tempfile.mkdtemp(prefix='kitty-mod-test-')
+        # What is on this terminal; the helper keeps one such folder per tty.
+        self.screen = os.path.join(self.cache, 'screens', re.sub(r'[^A-Za-z0-9]+', '-', self.pty.name).strip('-'))
+        os.makedirs(self.screen)
         self.env = {**os.environ, 'KITTY_MOD_SHM_WAIT': '0.2'}
 
     def tearDown(self):
@@ -119,18 +122,25 @@ class HelperTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         return done
 
+    def helper_on(self, tty_args, *args):
+        done = subprocess.run(
+            [sys.executable, SCRIPT, '--pid', str(os.getpid()), '--cache', self.cache, *tty_args, *args],
+            capture_output=True, text=True, env=self.env, timeout=60)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        return done
+
     def gauge(self, *extra, slot='t', level=40, seconds=0):
         return self.helper('overlay', os.path.join(TEMPLATES, 'context.svg'), '--slot', slot,
                            '--set', 'label=Context', '--set', f'level={level}', '--set', 'info=80k / 200k',
                            '--set', 'breath=0', '--from', 'level=0', '--seconds', str(seconds), *extra)
 
     def loop_pid(self, slot='t'):
-        with open(os.path.join(self.cache, f'loop-{slot}.pid')) as f:
+        with open(os.path.join(self.screen, f'loop-{slot}.pid')) as f:
             return int(f.read())
 
     def files(self):
         return sorted(os.path.relpath(p, self.cache) for p in glob.glob(os.path.join(self.cache, '**'), recursive=True)
-                      if p != self.cache + os.sep)
+                      if p != self.cache + os.sep and os.path.isfile(p))
 
 
 def make_image(folder, name, source):
@@ -252,7 +262,7 @@ class TerminalSafety(HelperTest):
             self.gauge(seconds=0.3)
             self.gauge('--breathe', 'breath', level=90, slot='u')
             for name in self.files():
-                self.assertRegex(name, r'^(img-[0-9a-f]{16}\.rgb|state\.json|slots\.json|overlay-[a-z0-9-]+\.json|'
+                self.assertRegex(name, r'^(screens/[A-Za-z0-9-]+/)?(img-[0-9a-f]{16}\.rgb|state\.json|slots\.json|overlay-[a-z0-9-]+\.json|'
                                        r'loop-[a-z0-9-]+\.pid)$', 'only the stills cache and small state may be on disk')
             self.assertEqual(set(glob.glob(os.path.join(tempfile.gettempdir(), 'kitty-mod-*'))), before_tmp)
         finally:
@@ -333,13 +343,13 @@ class TerminalSafety(HelperTest):
         self.assertEqual(leftover(data), b'')
         freed = {int(k[b'i']) for k, _ in commands(data) if k.get(b'd') == b'I'}
         self.assertTrue({4242, 4243, 4300, 4301, 4364, 4365} <= freed, freed)
-        self.assertFalse(glob.glob(os.path.join(self.cache, 'overlay-*.json')))
-        self.assertFalse(glob.glob(os.path.join(self.cache, 'loop-*.pid')))
+        self.assertFalse(glob.glob(os.path.join(self.screen, 'overlay-*.json')))
+        self.assertFalse(glob.glob(os.path.join(self.screen, 'loop-*.pid')))
 
     def test_stale_pid_file_kills_nothing_else(self):
         bystander = subprocess.Popen(['sleep', '30'])
         try:
-            with open(os.path.join(self.cache, 'loop-t.pid'), 'w') as f:
+            with open(os.path.join(self.screen, 'loop-t.pid'), 'w') as f:
                 f.write(str(bystander.pid))
             self.gauge()
             time.sleep(0.2)
@@ -368,7 +378,7 @@ class TerminalSafety(HelperTest):
         # 960 x 800 px in 120 x 40 cells of 8 x 20: x = 960 - 40 - 360 = 560 (col 70), y = 800 - 110 - 80 = 610.
         self.assertIn(b'\x1b[31;71H', data)
         self.assertEqual(commands(data)[0][0].get(b'Y'), b'10')
-        with open(os.path.join(self.cache, 'overlay-label.json')) as f:
+        with open(os.path.join(self.screen, 'overlay-label.json')) as f:
             self.assertEqual(json.load(f)['height'], 80)
 
     def test_refresh_overlays_only(self):
@@ -383,6 +393,31 @@ class TerminalSafety(HelperTest):
         self.assertEqual([k.get(b'a') for k, _ in commands(self.pty.take())], [b'p'])
         self.helper('refresh')
         self.assertIn(b'T', [k.get(b'a') for k, _ in commands(self.pty.take())])
+
+
+class Screens(HelperTest):
+    """Two sessions share the data folder; each terminal keeps to what it drew itself."""
+
+    def test_another_terminal_is_left_alone(self):
+        other = Pty()
+        folder = tempfile.mkdtemp(prefix='kitty-mod-img-')
+        try:
+            a = make_image(folder, 'a.png', 'testsrc=size=320x240')
+            b = make_image(folder, 'b.png', 'color=c=blue:size=320x240')
+            self.helper('show', '--', a)
+            self.gauge(slot='mine')
+            there = ['--tty', other.name]  # the later --tty wins
+            self.helper_on(there, 'show', '--', b)
+            self.helper_on(there, 'overlay', os.path.join(TEMPLATES, 'label.svg'), '--slot', 'theirs',
+                           '--set', 'name=x', '--set', 'branch=y')
+            self.assertEqual(self.helper('drawn').stdout.split(), ['mine'])
+            self.assertEqual(self.helper('refresh').stdout.strip(), f'showing {a}')
+            self.pty.take()
+            self.helper('clear')
+            self.assertEqual(self.helper_on(there, 'drawn').stdout.split(), ['theirs'])
+        finally:
+            other.close()
+            shutil.rmtree(folder)
 
 
 class AdoptImages(unittest.TestCase):
@@ -485,6 +520,53 @@ class InputSafety(HelperTest):
 
 
 @unittest.skipUnless(HAS_FFMPEG and HAS_RSVG, 'needs ffmpeg and rsvg-convert')
+class Widgets(HelperTest):
+    """Arranging and choosing widgets: places in cells, over the text, previews and thumbnails."""
+
+    def places(self, data):
+        return [k for k, _ in commands(data) if k.get(b'a') in (b'p', b'T')]
+
+    def test_front_then_back_by_cells(self):
+        before = self.pty.take()
+        self.gauge('--units', 'cells', '--corner', 'tl', '--margin', '3', '--margin-x', '5', '--front')
+        data = self.pty.take()
+        self.assertIn(b'\x1b[4;6H', data)  # row 3, column 5
+        self.assertEqual(self.places(data)[-1][b'z'], b'1')
+        # Moved while arranging: a placement only, no pixels.
+        self.helper('place', json.dumps({'t': {'corner': 'tl', 'x': 9, 'y': 2}}), '--front')
+        data = self.pty.take()
+        self.assertIn(b'\x1b[3;10H', data)
+        self.assertEqual([k[b'a'] for k, _ in commands(data)], [b'p'])
+        self.assertEqual(shm_names(data), [])
+        # Back under the text, from the far corner: 120 columns, the gauge 19 cells wide.
+        self.helper('place', json.dumps({'t': {'corner': 'tr', 'x': 0, 'y': 0}}))
+        data = self.pty.take()
+        self.assertIn(b'\x1b[1;102H', data)
+        self.assertEqual(self.places(data)[-1][b'z'], str(kitty_bg.OVERLAY_Z).encode())
+
+    def test_a_raw_svg_is_not_a_template(self):
+        path = os.path.join(self.cache, 'w.svg')
+        with open(path, 'w') as f:
+            f.write('<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20"><!-- {{ nonsense() }} --></svg>')
+        self.pty.take()
+        self.helper('overlay', path, '--raw', '--slot', 'w-t', '--size', '20')
+        self.assertTrue(self.places(self.pty.take()))
+
+    def test_geometry_previews_and_thumbnails_write_nothing_to_the_terminal(self):
+        self.pty.take()
+        geometry = json.loads(self.helper('geometry').stdout)
+        self.assertEqual(geometry, {'cols': 120, 'rows': 40, 'xpixels': 960, 'ypixels': 800})
+        image = make_image(self.cache, '-a b.png', 'testsrc=size=640x480')
+        thumbs = json.loads(self.helper('thumbs', image, '/no/such.jpg').stdout)
+        self.assertTrue(os.path.isfile(thumbs[0]))
+        self.assertIsNone(thumbs[1])
+        preview = self.helper('render', os.path.join(TEMPLATES, 'label.svg'), '--set', 'name=x', '--set', 'branch=',
+                              '--size', '360', '--height', '80').stdout.strip()
+        with open(preview, 'rb') as f:
+            self.assertEqual(f.read(4), b'\x89PNG')
+        self.assertEqual(self.pty.take(), b'')
+
+
 class Performance(HelperTest):
     def test_gauge_redraw_is_quick(self):
         start = time.monotonic()

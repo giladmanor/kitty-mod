@@ -1,0 +1,9 @@
+{
+  "title": "Clock",
+  "description": "The time and date",
+  "width": 280,
+  "height": 110,
+  "every": 5,
+  "command": ["python3", "widget.py"],
+  "actions": [{ "id": "hours", "label": "Clock: 12/24h" }]
+}

@@ -1,0 +1,8 @@
+{
+  "title": "System",
+  "description": "CPU load and disk space",
+  "width": 260,
+  "height": 120,
+  "every": 10,
+  "command": ["python3", "widget.py"]
+}

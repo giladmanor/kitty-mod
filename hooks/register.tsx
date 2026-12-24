@@ -1,4 +1,9 @@
-import type { EngineInterface, Register } from 'claude-code'
+import type { EngineInterface, Register, RenderElement } from 'claude-code'
+import { arrangeView, canvasMap, pickerView, type Block, type PickItem, type PickModel } from './views'
+import {
+  BUILTINS, GAUGE_IDS, cellToSpot, cellsOf, clampCell, parseChoice, parseManifest, parseOutput, pickNumber,
+  pixelsToCell, spotToCell, type Cell, type Geometry, type Spot, type WidgetSpec,
+} from './widgets'
 
 /**
  * kitty-mod: a background image behind the terminal's text, drawn with the
@@ -29,6 +34,13 @@ import type { EngineInterface, Register } from 'claude-code'
  * "Context" (`overlays/context.svg`), a temperature gauge of how full the context
  * window is, whose thermometer breathes red past 75%. They move after every turn
  * (`session.measure`).
+ *
+ * Widgets: the gauges, the label and every folder with a `widget.json` and a
+ * program that prints an SVG (`widgets/` here, or in the data folder). "select
+ * widgets" opens a full pane of them; "arrange widgets" draws the chosen ones
+ * over the text, to be dragged (`arrange.ts`) until Done, then back under it.
+ * Each program widget runs on its own timer, paused while arranging.
+ * "select a wallpaper" opens the same kind of pane with thumbnails.
  */
 
 const PLUGIN = 'kitty-mod'
@@ -43,6 +55,17 @@ const LABEL_MARGIN_X = 40
 const LABEL_MAX = 60
 // After a `/clear`, wait this long for the screen to be redrawn before drawing again.
 const CLEAR_REDRAW_MS = 500
+// The full panes: choosing a wallpaper or widgets, and arranging the widgets.
+const PICK_PANE = 'kitty-pick'
+const ARRANGE_PANE = 'kitty-arrange'
+// How long a dropped command takes to come back to the prompt box.
+const DROP_WAIT_MS = 50
+const DROP_TRIES = 6
+// Rows of the arranging pane above its canvas.
+const ARRANGE_HEADER = 2
+const PANE_SETTLE_MS = 300
+const MAX_THUMBNAILS = 200
+const THUMB_BATCH = 16
 
 type GaugeSpec = {
   slot: string
@@ -80,6 +103,10 @@ type Settings = {
   label: boolean
   // What the label says instead of the repo's name ('' for the name).
   labelText: string
+  // Program widgets chosen, gauges taken away, and the places widgets were moved to.
+  widgets: string[]
+  off: string[]
+  layout: Record<string, Spot>
 }
 
 // A directory's last setup, kept in the data folder (`kitty/projects/`), so a
@@ -94,6 +121,18 @@ type ProjectSetup = {
   gauge?: boolean
   label?: boolean
   labelText?: string
+  widgets?: string[]
+  off?: string[]
+  layout?: Record<string, Spot>
+}
+
+type Editing = {
+  geometry: Geometry
+  // The widgets being arranged, their sizes in cells and where each is.
+  blocks: Block[]
+  moved: Set<string>
+  placing: boolean
+  again: boolean
 }
 
 type Gauge = {
@@ -129,6 +168,12 @@ type Runtime = {
   root: string | null
   // What the label shows now, `name|branch`.
   labelDrawn: string | null
+  // Program widgets found, their timers, and those running now.
+  specs: WidgetSpec[]
+  timers: Map<string, { every: number; cancel: () => void }>
+  running: Set<string>
+  picker: Omit<PickModel, 'columns'> | null
+  editing: Editing | null
 }
 
 type CycleSpec = { images: string[]; index: number; where: string; shuffle?: boolean }
@@ -145,6 +190,8 @@ type Command =
   | { kind: 'interval'; seconds: number }
   | { kind: 'gauge'; on: boolean }
   | { kind: 'label'; on: boolean; text?: string }
+  | { kind: 'pick'; what: 'wallpaper' | 'widgets' }
+  | { kind: 'arrange' }
 
 export const register: Register = (on, options) => {
   const settings: Settings = {
@@ -161,6 +208,9 @@ export const register: Register = (on, options) => {
     gauge: options.gauge !== false,
     label: options.label !== false,
     labelText: typeof options.labelText === 'string' ? options.labelText.trim().slice(0, LABEL_MAX) : '',
+    widgets: [],
+    off: [],
+    layout: {},
   }
 
   const st: Runtime = { settings, current: null, lastSize: null, cycle: null, cycleSpec: null,
@@ -178,6 +228,11 @@ export const register: Register = (on, options) => {
     gaugeError: null,
     root: null,
     labelDrawn: null,
+    specs: [],
+    timers: new Map(),
+    running: new Set(),
+    picker: null,
+    editing: null,
   }
 
   on('session.start', async ($, e, next) => {
@@ -206,6 +261,9 @@ export const register: Register = (on, options) => {
     st.cycle?.cancel()
     st.cycle = null
     st.gaugeTimer?.cancel()
+    stopWidgetTimers(st)
+    st.editing = null
+    st.picker = null
     st.labelDrawn = null
     await run(st, $, ['clear']).catch(() => undefined)
     return next(e)
@@ -224,9 +282,77 @@ export const register: Register = (on, options) => {
     return next(e)
   })
 
+  on('ui.render', { component: 'Pane', requestId: PICK_PANE }, ($, e) => {
+    const el = $.ui.resolve(e)
+    const picker = st.picker
+    if (picker === null) {
+      return h(el.Text, { dimColor: true }, 'Nothing to choose. Esc closes.') as RenderElement
+    }
+    // Each handler returns its work: a pane opened before it ends counts as asked for, and may fill the window.
+    return pickerView(el, { ...picker, columns: e.props.bodyColumns }, {
+      choose: index => choose(st, $, index).catch(error => report($, error)),
+      typed: text => typed(st, $, text).catch(error => report($, error)),
+      done: () => chooseWidgets(st, $).catch(error => report($, error)),
+      cancel: () => closePicker(st, $).catch(error => report($, error)),
+    })
+  })
+
+  on('ui.render', { component: 'Pane', requestId: ARRANGE_PANE }, ($, e) => {
+    const el = $.ui.resolve(e)
+    const editing = st.editing
+    if (editing === null) {
+      return h(el.Text, { dimColor: true }, 'Done. Esc closes.') as RenderElement
+    }
+    const { cols, rows } = editing.geometry
+    const map = canvasMap({ cols, rows }, { columns: e.props.bodyColumns, rows: e.props.scroll.bodyRows }, ARRANGE_HEADER)
+    const actions = editing.blocks.flatMap(block =>
+      (st.specs.find(spec => spec.id === block.id)?.actions ?? []).map(a => ({ widget: block.id, id: a.id, label: a.label })),
+    )
+    const docked = e.props.placement === 'dock'
+    return arrangeView(el, { docked, blocks: editing.blocks, cols, rows, columns: e.props.bodyColumns, ...map }, actions, {
+      action: (widget, id) => void act(st, $, widget, id).catch(error => report($, error)),
+      done: () => void finishArrange(st, $, true).catch(error => report($, error)),
+    })
+  })
+
+  on('ui.message', ($, e, next) => {
+    if (e.requestId === ARRANGE_PANE && st.editing !== null) {
+      const data = e.data as { done?: unknown; places?: Record<string, Cell> }
+      moveBlocks(st.editing, data.places ?? {})
+      void queuePlace(st, $)
+        .then(() => (data.done === true ? finishArrange(st, $, true) : undefined))
+        .catch(error => report($, error))
+    }
+    return next(e)
+  })
+
+  on('ui.close', async ($, e, next) => {
+    const closed = await next(e)
+    // The person closed a pane (Esc, its close mark): the picker is off, the arranging is done.
+    if (e.origin.kind === 'person') {
+      if (e.id === PICK_PANE && st.picker !== null) {
+        st.picker = null
+        void redrawBackground(st, $).catch(error => report($, error))
+      } else if (e.id === ARRANGE_PANE && st.editing !== null) {
+        void finishArrange(st, $, false).catch(error => report($, error))
+      }
+    }
+    return closed
+  })
+
   on('prompt.submit', async ($, e, next) => {
     if (e.command !== undefined || e.isMeta === true) {
       return next(e)
+    }
+    // An open picker also takes its number (or "cancel") from the prompt.
+    const reply = e.text.trim().toLowerCase()
+    if (st.picker !== null && (reply === 'cancel' || pickNumber(reply, st.picker.items.length) !== null)) {
+      void typed(st, $, reply).catch(error => report($, error))
+      return { drop: reply === 'cancel' ? 'Cancelled.' : `Picked ${reply}.` }
+    }
+    if (st.editing !== null && reply === 'done') {
+      void finishArrange(st, $, true).catch(error => report($, error))
+      return { drop: 'Widgets placed.' }
     }
     const command = parseCommand(e.text)
     if (command === null) {
@@ -234,6 +360,26 @@ export const register: Register = (on, options) => {
     }
 
     switch (command.kind) {
+      case 'pick': {
+        if (!(await openPicker(st, $, command.what))) {
+          return { drop: `No images in ${(await imageFolders($, settings)).join(' or ')}` }
+        }
+        void clearDropped($, e.text).catch(error => report($, error))
+        return {
+          drop: command.what === 'wallpaper'
+            ? 'Choose a wallpaper: click one or type its number. Esc cancels.'
+            : 'Choose widgets: click or type numbers, then Arrange. Esc cancels.',
+        }
+      }
+
+      case 'arrange': {
+        if (!(await openArrange(st, $))) {
+          return { drop: 'No widgets to arrange. Say "select widgets".' }
+        }
+        void clearDropped($, e.text).catch(error => report($, error))
+        return { drop: 'Arranging widgets: click the pane to fill the window, drag, then Done.' }
+      }
+
       case 'stop': {
         const wasCycling = st.cycle !== null
         stopCycle(st, $)
@@ -332,17 +478,20 @@ export const register: Register = (on, options) => {
           settings.gauge = false
           st.gaugeTimer?.cancel()
           await clearGauges($)
+          await saveChoice(st, $)
           await saveProject(st, $)
           const saved = await saveOption($, 'gauge', false)
           return { drop: `Token gauges hidden${saved ? '' : ' (for this session; could not save it)'}.` }
         }
         const wasOn = settings.gauge
-        if (wasOn && st.gaugeError === null && st.gauges.some(gauge => gauge.drawn !== null)) {
+        if (wasOn && settings.off.length === 0 && st.gaugeError === null && st.gauges.some(gauge => gauge.drawn !== null)) {
           return { drop: 'The token gauges are already shown.' }
         }
         // Off, failed before (librsvg installed since?), or not drawn yet: (re)start them.
         settings.gauge = true
+        settings.off = []
         st.gaugeError = null
+        await saveChoice(st, $)
         await startGauge(st, $).catch(error => {
           st.gaugeError ??= errorText(error)
         })
@@ -583,7 +732,12 @@ async function startGauge(st: Runtime, $: Dollar): Promise<void> {
     return
   }
   const kept = await loadGauges($)
-  const env = await $.process.hookEnv()
+  const drawn = await drawnSlots($)
+  for (const slot of st.settings.off) {
+    if (GAUGE_IDS.includes(slot) && drawn.includes(slot)) {
+      await overlay($, ['--slot', slot, '--clear'])
+    }
+  }
   for (const gauge of st.gauges) {
     const last = kept[gauge.spec.slot]
     if (last === undefined) {
@@ -594,13 +748,19 @@ async function startGauge(st: Runtime, $: Dollar): Promise<void> {
     gauge.info = last.info ?? ''
     gauge.from = last.level
     // After a reload `refresh` has brought the last overlay back; after a session's end it was cleared.
-    const onScreen = await $.fs.exists(
-      `${env.CLAUDE_PLUGIN_DATA ?? `${$.plugin.root}/.cache`}/kitty/overlay-${gauge.spec.slot}.json`,
-    )
-    gauge.drawn = onScreen ? last.drawn : null
+    gauge.drawn = drawn.includes(gauge.spec.slot) ? last.drawn : null
   }
   const usage = await $.session.usage()
   await updateGauge(st, $, usage.context, usage.rateLimits)
+  if (st.editing !== null) {
+    return // arranging: the widgets are out of their timers until Done
+  }
+  tickGauges(st, $)
+}
+
+/** Redraws the gauges every 30 s, so the time to the reset moves. */
+function tickGauges(st: Runtime, $: Dollar): void {
+  st.gaugeTimer?.cancel()
   st.gaugeTimer = $.clock.every(30_000, () => {
     for (const gauge of st.gauges) {
       void drawGauge(st, $, gauge).catch(error => report($, error))
@@ -659,7 +819,7 @@ function gaugeStatus(st: Runtime): string {
 
 /** Renders a gauge when its level or reset text changed; the needle eases from where it was. */
 async function drawGauge(st: Runtime, $: Dollar, gauge: Gauge): Promise<void> {
-  if (!st.settings.gauge || gauge.level === null || st.gaugeError !== null) {
+  if (!isOn(st.settings, gauge.spec.slot) || st.editing !== null || gauge.level === null || st.gaugeError !== null) {
     return
   }
   const text =
@@ -685,8 +845,8 @@ async function drawGauge(st: Runtime, $: Dollar, gauge: Gauge): Promise<void> {
       ...(breathe ? ['--breathe', 'breath', '--period', '2.4'] : []),
       '--from', `level=${before}`,
       '--seconds', String(level === before ? 0 : Math.min(3, 1 + Math.abs(level - before) / 25)),
-      '--size', String(GAUGE_SIZE), '--margin', String(GAUGE_MARGIN),
-      '--margin-x', String(GAUGE_MARGIN + gauge.spec.position * (GAUGE_SIZE + GAUGE_GAP)), '--corner', 'tr',
+      '--size', String(GAUGE_SIZE),
+      ...placement(st.settings, gauge.spec.slot, gaugePlace(gauge.spec)),
     ]),
   )
   st.gaugeQueue = job.catch(() => undefined)
@@ -700,6 +860,10 @@ async function drawGauge(st: Runtime, $: Dollar, gauge: Gauge): Promise<void> {
     gauge.drawn = null
     throw error
   }
+}
+
+async function drawnSlots($: Dollar): Promise<string[]> {
+  return lines(await helper($, ['drawn']).catch(() => ''))
 }
 
 async function clearGauges($: Dollar): Promise<void> {
@@ -760,6 +924,530 @@ async function loadGauges($: Dollar): Promise<Record<string, KeptGauge>> {
 }
 
 // ---------------------------------------------------------------------------
+// Widgets: what is chosen, where each one is, and the program widgets' runs.
+
+const LABEL_PLACE = { corner: 'br' as const, marginX: LABEL_MARGIN_X, margin: LABEL_MARGIN }
+
+function gaugePlace(spec: GaugeSpec) {
+  return { corner: 'tr' as const, marginX: GAUGE_MARGIN + spec.position * (GAUGE_SIZE + GAUGE_GAP), margin: GAUGE_MARGIN }
+}
+
+/** The helper's placement arguments: where the widget was moved to (cells), else its default (pixels). */
+function placement(
+  settings: Settings, id: string, fallback: { corner: string; marginX: number; margin: number },
+): string[] {
+  const spot = settings.layout?.[id]
+  return spot === undefined
+    ? ['--margin', String(fallback.margin), '--margin-x', String(fallback.marginX), '--corner', fallback.corner]
+    : ['--units', 'cells', '--margin', String(spot.y), '--margin-x', String(spot.x), '--corner', spot.corner]
+}
+
+function isOn(settings: Settings, id: string): boolean {
+  if (GAUGE_IDS.includes(id)) {
+    return settings.gauge && !settings.off?.includes(id)
+  }
+  return id === 'label' ? settings.label : settings.widgets.includes(id)
+}
+
+/** A widget's overlay slot in the helper. */
+function slotOf(id: string): string {
+  return GAUGE_IDS.includes(id) || id === 'label' ? id : `w-${id}`
+}
+
+/** The program widgets: a folder each, the person's (data folder) before the shipped ones. */
+async function loadSpecs($: Dollar): Promise<WidgetSpec[]> {
+  const specs: WidgetSpec[] = []
+  for (const folder of [`${await dataFolder($)}/widgets`, `${$.plugin.root}/widgets`]) {
+    const entries = await $.fs.list(folder).catch(() => [])
+    for (const entry of [...entries].sort((a, b) => a.name.localeCompare(b.name))) {
+      if (entry.kind !== 'dir' || specs.some(spec => spec.id === entry.name)) {
+        continue
+      }
+      const dir = `${folder}/${entry.name}`
+      const spec = parseManifest(await $.fs.read(`${dir}/widget.json`).catch(() => ''), entry.name, dir)
+      if (spec !== null) {
+        specs.push(spec)
+      }
+    }
+  }
+  return specs
+}
+
+async function choiceFile($: Dollar): Promise<string> {
+  return `${await dataFolder($)}/kitty/widgets.json`
+}
+
+/** The last choice of widgets made anywhere: what a directory with no setup starts from. */
+async function loadChoice($: Dollar) {
+  try {
+    return parseChoice(JSON.parse(await $.fs.read(await choiceFile($))))
+  } catch {
+    return {}
+  }
+}
+
+async function saveChoice(st: Runtime, $: Dollar): Promise<void> {
+  const { widgets, off, layout } = st.settings
+  await $.fs
+    .write(await choiceFile($), JSON.stringify({ widgets, off, layout }))
+    .catch(error => report($, `could not save the widgets: ${errorText(error)}`))
+  await saveProject(st, $)
+}
+
+/** Runs a widget's program: the mod's JSON on its stdin, an SVG back, kept in a file for the helper. */
+async function runWidget(
+  st: Runtime, $: Dollar, spec: WidgetSpec, mode: 'background' | 'edit' | 'preview', action?: string,
+): Promise<{ path: string; every?: number }> {
+  const data = await dataFolder($)
+  const done = await $.process.run(spec.command, {
+    cwd: spec.dir,
+    timeoutMs: 20_000,
+    stdin: JSON.stringify({
+      id: spec.id, mode, action, width: spec.width, height: spec.height,
+      root: st.root, state_dir: `${data}/widget-state`,
+    }),
+  })
+  const out = done.exitCode === 0 ? parseOutput(done.stdout) : null
+  if (out === null) {
+    const why = done.stderr.trim().split('\n').at(-1) || (done.exitCode === 0 ? 'printed no SVG' : `exit ${done.exitCode}`)
+    throw new Error(`widget ${spec.id}: ${why}`)
+  }
+  const path = `${data}/kitty/widgets/${spec.id}.svg`
+  await $.fs.write(path, out.svg)
+  return { path, ...(out.every === undefined ? {} : { every: out.every }) }
+}
+
+/** Runs a program widget and draws it where it goes: under the text, or over it while arranging. */
+async function drawWidget(st: Runtime, $: Dollar, spec: WidgetSpec, action?: string): Promise<void> {
+  st.running.add(spec.id)
+  try {
+    const out = await runWidget(st, $, spec, st.editing === null ? 'background' : 'edit', action)
+    const block = st.editing?.blocks.find(b => b.id === spec.id)
+    if ((st.editing !== null && block === undefined) || !isOn(st.settings, spec.id)) {
+      return
+    }
+    const job = st.gaugeQueue.then(() =>
+      overlay($, [
+        out.path, '--raw', '--slot', slotOf(spec.id), '--size', String(spec.width), '--height', String(spec.height),
+        ...(block === undefined
+          ? placement(st.settings, spec.id, { corner: 'tl', marginX: 40, margin: 40 })
+          : ['--units', 'cells', '--corner', 'tl', '--margin', String(block.row), '--margin-x', String(block.col), '--front']),
+      ]),
+    )
+    st.gaugeQueue = job.catch(() => undefined)
+    await job
+    // The widget decides how often it runs: its manifest, or what it last said.
+    if (st.editing === null) {
+      schedule(st, $, spec, out.every ?? spec.every)
+    }
+  } finally {
+    st.running.delete(spec.id)
+  }
+}
+
+function schedule(st: Runtime, $: Dollar, spec: WidgetSpec, every: number): void {
+  if (st.timers.get(spec.id)?.every === every) {
+    return
+  }
+  st.timers.get(spec.id)?.cancel()
+  const timer = $.clock.every(every * 1000, () => {
+    if (st.running.has(spec.id)) {
+      return // the last run has not finished
+    }
+    void drawWidget(st, $, spec).catch(error => {
+      // One message, not one every run; choosing it again (or a new session) retries.
+      st.timers.get(spec.id)?.cancel()
+      st.timers.delete(spec.id)
+      report($, error)
+    })
+  })
+  st.timers.set(spec.id, { every, cancel: () => timer.cancel() })
+}
+
+function stopWidgetTimers(st: Runtime): void {
+  for (const timer of st.timers.values()) {
+    timer.cancel()
+  }
+  st.timers.clear()
+}
+
+async function drawWidgets(st: Runtime, $: Dollar): Promise<void> {
+  for (const spec of st.specs.filter(spec => isOn(st.settings, spec.id))) {
+    await drawWidget(st, $, spec).catch(error => report($, error))
+  }
+}
+
+/** At session start: find the widgets, draw the chosen ones and take away the others left on screen. */
+async function startWidgets(st: Runtime, $: Dollar): Promise<void> {
+  stopWidgetTimers(st)
+  st.specs = await loadSpecs($)
+  const drawn = await drawnSlots($)
+  for (const spec of st.specs.filter(spec => !isOn(st.settings, spec.id))) {
+    if (drawn.includes(slotOf(spec.id))) {
+      await overlay($, ['--slot', slotOf(spec.id), '--clear'])
+    }
+  }
+  await drawWidgets(st, $)
+}
+
+// ---------------------------------------------------------------------------
+// Choosing: thumbnails of the wallpapers or the widgets, in a full pane.
+
+async function openPicker(st: Runtime, $: Dollar, kind: 'wallpaper' | 'widgets'): Promise<boolean> {
+  if (st.editing !== null) {
+    await finishArrange(st, $, true)
+  }
+  let items: PickItem[]
+  let chosen: string[] = []
+  if (kind === 'wallpaper') {
+    const images = (await listImages($, st.settings)).slice(0, MAX_THUMBNAILS)
+    items = images.map(image => ({
+      id: image, title: basename(image), description: '', thumb: null, width: 390, height: 210,
+    }))
+    chosen = st.current === null ? [] : [st.current]
+    if (items.length === 0) {
+      return false
+    }
+  } else {
+    st.specs = await loadSpecs($)
+    const all = [...BUILTINS, ...st.specs]
+    items = all.map(spec => ({
+      id: spec.id, title: spec.title, description: spec.description, thumb: null, width: spec.width, height: spec.height,
+    }))
+    chosen = all.filter(spec => isOn(st.settings, spec.id)).map(spec => spec.id)
+  }
+  const picker = { kind, items, chosen, loading: true }
+  st.picker = picker
+  await $.ui.open({
+    id: PICK_PANE, title: kind === 'wallpaper' ? 'Wallpapers' : 'Widgets',
+    focus: true, placement: 'full', closeOnEscape: true,
+  })
+  $.ui.invalidate('ui.render')
+  void loadThumbs(st, $, picker).catch(error => report($, error))
+  return true
+}
+
+/**
+ * The engine puts a dropped command's words back in the prompt box; take them
+ * out, so a later click on the pane fills the window and Enter does not repeat it.
+ */
+async function clearDropped($: Dollar, typed: string): Promise<void> {
+  for (let tries = 0; tries < DROP_TRIES; tries++) {
+    await $.clock.sleep(DROP_WAIT_MS)
+    if ((await $.prompt.read()).text.trim() === typed.trim()) {
+      await $.prompt.fill({ text: '' })
+      return
+    }
+  }
+}
+
+/** Fills the thumbnails in, a batch at a time, while the picker is still the one open. */
+async function loadThumbs(st: Runtime, $: Dollar, picker: Omit<PickModel, 'columns'>): Promise<void> {
+  const cache = `${await dataFolder($)}/kitty`
+  for (let at = 0; at < picker.items.length && st.picker === picker; at += THUMB_BATCH) {
+    const batch = picker.items.slice(at, at + THUMB_BATCH)
+    if (picker.kind === 'wallpaper') {
+      const paths = JSON.parse(await tool($, ['--cache', cache, 'thumbs', ...batch.map(item => item.id)])) as (string | null)[]
+      batch.forEach((item, i) => (item.thumb = paths[i] ?? null))
+    } else {
+      for (const item of batch) {
+        item.thumb = await widgetPreview(st, $, item.id).catch(() => null)
+      }
+    }
+    $.ui.invalidate('ui.render')
+  }
+  picker.loading = false
+  $.ui.invalidate('ui.render')
+}
+
+/** A widget drawn once to a small PNG: a gauge from its template, a program widget by running it. */
+async function widgetPreview(st: Runtime, $: Dollar, id: string): Promise<string> {
+  const cache = `${await dataFolder($)}/kitty`
+  const spec = [...BUILTINS, ...st.specs].find(spec => spec.id === id)!
+  let args: string[]
+  const gauge = st.gauges.find(gauge => gauge.spec.slot === id)
+  if (gauge !== undefined) {
+    args = [
+      `${$.plugin.root}/${gauge.spec.template}`,
+      '--set', `label=${gauge.spec.label}`, '--set', `level=${gauge.level ?? 60}`,
+      '--set', 'reset=', '--set', `info=${gauge.info}`, '--set', 'breath=0',
+    ]
+  } else if (id === 'label') {
+    const { name, branch } = await labelValues($, st.root ?? (await $.session.root()), st.settings.labelText)
+    args = [`${$.plugin.root}/overlays/label.svg`, '--set', `name=${name}`, '--set', `branch=${branch}`]
+  } else {
+    args = [(await runWidget(st, $, spec, 'preview')).path, '--raw']
+  }
+  return tool($, ['--cache', cache, 'render', ...args, '--size', String(spec.width), '--height', String(spec.height)])
+}
+
+/** A picture picked, or a widget added or taken away. */
+async function choose(st: Runtime, $: Dollar, index: number): Promise<void> {
+  const picker = st.picker
+  const item = picker?.items[index]
+  if (picker === null || item === undefined) {
+    return
+  }
+  if (picker.kind === 'widgets') {
+    picker.chosen = picker.chosen.includes(item.id)
+      ? picker.chosen.filter(id => id !== item.id)
+      : [...picker.chosen, item.id]
+    $.ui.invalidate('ui.render')
+    return
+  }
+  await closePicker(st, $, false)
+  stopCycle(st, $)
+  await show(st, $, item.id, st.settings.fade)
+}
+
+async function typed(st: Runtime, $: Dollar, text: string): Promise<void> {
+  const picker = st.picker
+  if (picker === null) {
+    return
+  }
+  const index = pickNumber(text, picker.items.length)
+  if (index !== null) {
+    await choose(st, $, index)
+  } else if (/^\s*(?:cancel|q)\s*$/i.test(text)) {
+    await closePicker(st, $)
+  } else if (text.trim() === '' && picker.kind === 'widgets') {
+    await chooseWidgets(st, $)
+  } else {
+    $.ui.toast(`${PLUGIN}: type a number from 1 to ${picker.items.length}, or "cancel"`)
+  }
+}
+
+async function closePicker(st: Runtime, $: Dollar, redraw = true): Promise<void> {
+  st.picker = null
+  await $.ui.close({ id: PICK_PANE })
+  if (redraw) {
+    await redrawBackground(st, $)
+  }
+}
+
+/** A full pane may have painted over the images: send the background again. */
+async function redrawBackground(st: Runtime, $: Dollar): Promise<void> {
+  await $.clock.sleep(PANE_SETTLE_MS)
+  if (st.current !== null) {
+    await run(st, $, ['refresh'])
+  }
+}
+
+/** The widgets picker's "Arrange": adds and takes away what changed, then arranges what is left. */
+async function chooseWidgets(st: Runtime, $: Dollar): Promise<void> {
+  const picker = st.picker
+  if (picker === null || picker.kind !== 'widgets') {
+    return
+  }
+  const chosen = new Set(picker.chosen)
+  st.picker = null
+  const settings = st.settings
+  const gauges = GAUGE_IDS.filter(id => chosen.has(id))
+  settings.gauge = gauges.length > 0
+  settings.off = gauges.length > 0 ? GAUGE_IDS.filter(id => !chosen.has(id)) : []
+  settings.label = chosen.has('label')
+  const removed = st.specs.filter(spec => settings.widgets.includes(spec.id) && !chosen.has(spec.id))
+  settings.widgets = st.specs.filter(spec => chosen.has(spec.id)).map(spec => spec.id)
+
+  for (const id of [...GAUGE_IDS, 'label', ...removed.map(spec => spec.id)].filter(id => !chosen.has(id))) {
+    st.timers.get(id)?.cancel()
+    st.timers.delete(id)
+    await overlay($, ['--slot', slotOf(id), '--clear']).catch(() => undefined)
+    const gauge = st.gauges.find(gauge => gauge.spec.slot === id)
+    if (gauge !== undefined) {
+      gauge.drawn = null
+    }
+  }
+  st.labelDrawn = null
+  st.gaugeError = null
+  await saveChoice(st, $)
+  await $.ui.close({ id: PICK_PANE })
+  if (!(await openArrange(st, $))) {
+    await redrawBackground(st, $)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Arranging: the chosen widgets over the text, dragged into place, then back under it.
+
+/** Where each chosen widget is now, in cells. */
+function blocksFor(st: Runtime, geometry: Geometry): Block[] {
+  let stacked = 2
+  return [...BUILTINS, ...st.specs]
+    .filter(spec => isOn(st.settings, spec.id))
+    .map(spec => {
+      const size = cellsOf(spec, geometry)
+      const spot = st.settings.layout[spec.id]
+      const gauge = st.gauges.find(gauge => gauge.spec.slot === spec.id)
+      const fallback = gauge !== undefined ? gaugePlace(gauge.spec) : spec.id === 'label' ? LABEL_PLACE : null
+      let cell: Cell
+      if (spot !== undefined) {
+        cell = spotToCell(spot, size, geometry)
+      } else if (fallback !== null) {
+        cell = pixelsToCell(fallback.corner, fallback.marginX, fallback.margin, spec, geometry)
+      } else {
+        // A new program widget: down the left side.
+        cell = clampCell({ col: 2, row: stacked }, size, geometry)
+        stacked += size.h + 1
+      }
+      return { id: spec.id, title: spec.title, ...cell, ...size }
+    })
+}
+
+/** Takes the places the canvas posted, each checked. */
+function moveBlocks(editing: Editing, places: Record<string, Cell>): void {
+  editing.blocks = editing.blocks.map(block => {
+    const place = places[block.id]
+    if (place === undefined || !Number.isFinite(place.col) || !Number.isFinite(place.row)) {
+      return block
+    }
+    const cell = clampCell(place, block, editing.geometry)
+    if (cell.col !== block.col || cell.row !== block.row) {
+      editing.moved.add(block.id)
+    }
+    return { ...block, ...cell }
+  })
+}
+
+/** Out of their timers and over the text, with the canvas to drag them; false with no widgets chosen. */
+async function openArrange(st: Runtime, $: Dollar): Promise<boolean> {
+  st.specs = await loadSpecs($)
+  const geometry = JSON.parse(await helper($, ['geometry'])) as Geometry
+  const blocks = blocksFor(st, geometry)
+  if (blocks.length === 0) {
+    return false
+  }
+  st.gaugeTimer?.cancel()
+  stopWidgetTimers(st)
+  const editing: Editing = { geometry, blocks, moved: new Set(), placing: false, again: false }
+  // A new program widget's stacked place is kept even if it is not dragged.
+  for (const block of blocks) {
+    if (st.settings.layout[block.id] === undefined && st.specs.some(spec => spec.id === block.id)) {
+      editing.moved.add(block.id)
+    }
+  }
+  st.editing = editing
+  await $.ui.open({ id: ARRANGE_PANE, title: 'Arrange widgets', focus: true, placement: 'full', closeOnEscape: true })
+  $.ui.invalidate('ui.render')
+  void drawInFront(st, $, editing).catch(error => report($, error))
+  return true
+}
+
+async function drawInFront(st: Runtime, $: Dollar, editing: Editing): Promise<void> {
+  await redrawBackground(st, $)
+  for (const block of editing.blocks) {
+    if (st.editing !== editing) {
+      return
+    }
+    const spec = st.specs.find(spec => spec.id === block.id)
+    if (spec !== undefined) {
+      await drawWidget(st, $, spec).catch(error => report($, error))
+      continue
+    }
+    const args = await frontArgs(st, $, block.id)
+    const at = st.editing?.blocks.find(b => b.id === block.id)
+    if (at === undefined || st.editing !== editing) {
+      return
+    }
+    const job = st.gaugeQueue.then(() =>
+      overlay($, [...args, '--units', 'cells', '--corner', 'tl', '--margin', String(at.row), '--margin-x', String(at.col), '--front']),
+    )
+    st.gaugeQueue = job.catch(() => undefined)
+    await job.catch(error => report($, error))
+  }
+  // Dragged while they were being drawn.
+  await queuePlace(st, $)
+}
+
+/** A gauge or the label, still, for the arranging: a gauge with no reading yet shows empty. */
+async function frontArgs(st: Runtime, $: Dollar, id: string): Promise<string[]> {
+  const gauge = st.gauges.find(gauge => gauge.spec.slot === id)
+  if (gauge !== undefined) {
+    return [
+      `${$.plugin.root}/${gauge.spec.template}`, '--slot', id,
+      '--set', `label=${gauge.spec.label}`, '--set', `level=${gauge.level ?? 0}`,
+      '--set', 'reset=', '--set', `info=${gauge.info}`, '--set', 'breath=0', '--size', String(GAUGE_SIZE),
+    ]
+  }
+  const { name, branch } = await labelValues($, st.root ?? (await $.session.root()), st.settings.labelText)
+  return [
+    `${$.plugin.root}/overlays/label.svg`, '--slot', 'label',
+    '--set', `name=${name}`, '--set', `branch=${branch}`, '--size', String(LABEL_WIDTH), '--height', String(LABEL_HEIGHT),
+  ]
+}
+
+/** Moves the pictures to their boxes: one helper run at a time, the latest places. */
+async function queuePlace(st: Runtime, $: Dollar): Promise<void> {
+  const editing = st.editing
+  if (editing === null) {
+    return
+  }
+  if (editing.placing) {
+    editing.again = true
+    return
+  }
+  editing.placing = true
+  try {
+    do {
+      editing.again = false
+      const spots = Object.fromEntries(editing.blocks.map(b => [slotOf(b.id), { corner: 'tl', x: b.col, y: b.row }]))
+      await run(st, $, ['place', JSON.stringify(spots), '--front'])
+    } while (editing.again && st.editing === editing)
+  } finally {
+    editing.placing = false
+  }
+}
+
+/** A widget's button in the arranging pane: its program gets the action and is drawn again. */
+async function act(st: Runtime, $: Dollar, id: string, action: string): Promise<void> {
+  const spec = st.specs.find(spec => spec.id === id)
+  if (spec !== undefined && st.editing !== null) {
+    await drawWidget(st, $, spec, action)
+  }
+}
+
+/** Done: the places kept, everything back under the text and on its timers. */
+async function finishArrange(st: Runtime, $: Dollar, close: boolean): Promise<void> {
+  const editing = st.editing
+  if (editing === null) {
+    return
+  }
+  st.editing = null
+  const layout = { ...st.settings.layout }
+  for (const block of editing.blocks) {
+    if (editing.moved.has(block.id)) {
+      layout[block.id] = cellToSpot(block, block, editing.geometry)
+    }
+  }
+  st.settings.layout = layout
+  if (close) {
+    await $.ui.close({ id: ARRANGE_PANE })
+  }
+  await saveChoice(st, $)
+  // After the last move, so it cannot land on top of what is drawn next.
+  await st.queue
+  await redrawBackground(st, $)
+  // Draw each again under the text (a gauge not measured yet, or not chosen, goes).
+  for (const gauge of st.gauges) {
+    gauge.drawn = null
+    if (gauge.level !== null) {
+      gauge.from = gauge.level
+    } else if (isOn(st.settings, gauge.spec.slot)) {
+      await overlay($, ['--slot', gauge.spec.slot, '--clear']).catch(() => undefined)
+    }
+  }
+  st.labelDrawn = null
+  if (st.settings.gauge) {
+    for (const gauge of st.gauges) {
+      await drawGauge(st, $, gauge).catch(error => report($, error))
+    }
+    tickGauges(st, $)
+  }
+  await drawLabel(st, $).catch(error => report($, error))
+  await drawWidgets(st, $)
+}
+
+// ---------------------------------------------------------------------------
 // The directory's setup (issue #4) and the background label (issue #5).
 
 /**
@@ -787,12 +1475,17 @@ async function afterClear(st: Runtime, $: Dollar): Promise<void> {
   }
   st.labelDrawn = null
   await drawLabel(st, $)
+  await drawWidgets(st, $)
 }
 
 /** At session start: the directory's own setup if it has one, else the last background shown anywhere. */
 async function restore(st: Runtime, $: Dollar): Promise<void> {
   st.root = await $.session.root()
   await adoptImages($, st.settings).catch(error => report($, error))
+  // A reload leaves its panes up with nothing behind them.
+  await $.ui.close({ id: PICK_PANE }).catch(() => undefined)
+  await $.ui.close({ id: ARRANGE_PANE }).catch(() => undefined)
+  Object.assign(st.settings, await loadChoice($))
   const setup = await loadProject($, st.root)
   if (setup !== null) {
     applyProject(st.settings, setup)
@@ -829,6 +1522,7 @@ async function restore(st: Runtime, $: Dollar): Promise<void> {
   )
   st.labelDrawn = null
   void drawLabel(st, $).catch(error => report($, `background label: ${errorText(error)}`))
+  void startWidgets(st, $).catch(error => report($, error))
   // From its first session, a directory keeps its own setup.
   await saveProject(st, $)
 }
@@ -898,6 +1592,7 @@ function applyProject(settings: Settings, setup: ProjectSetup): void {
   if (typeof setup.labelText === 'string') {
     settings.labelText = setup.labelText.slice(0, LABEL_MAX)
   }
+  Object.assign(settings, parseChoice(setup))
   if (setup.cycle !== undefined && setup.cycle !== null && !validCycle(setup.cycle)) {
     setup.cycle = null
   }
@@ -915,6 +1610,9 @@ function projectSetup(st: Runtime, root: string): ProjectSetup {
     gauge,
     label,
     labelText,
+    widgets: st.settings.widgets,
+    off: st.settings.off,
+    layout: st.settings.layout,
   }
 }
 
@@ -932,6 +1630,9 @@ async function drawLabel(st: Runtime, $: Dollar): Promise<string> {
   if (!st.settings.label || st.root === null) {
     return 'off'
   }
+  if (st.editing !== null) {
+    return 'being arranged'
+  }
   const { name, branch } = await labelValues($, st.root, st.settings.labelText)
   const drawn = `${name}|${branch}`
   if (drawn === st.labelDrawn) {
@@ -944,7 +1645,7 @@ async function drawLabel(st: Runtime, $: Dollar): Promise<string> {
       '--slot', 'label',
       '--set', `name=${name}`, '--set', `branch=${branch}`,
       '--size', String(LABEL_WIDTH), '--height', String(LABEL_HEIGHT),
-      '--margin', String(LABEL_MARGIN), '--margin-x', String(LABEL_MARGIN_X), '--corner', 'br',
+      ...placement(st.settings, 'label', LABEL_PLACE),
     ]),
   )
   st.gaugeQueue = job.catch(() => undefined)
@@ -990,6 +1691,19 @@ function parseCommand(text: string): Command | null {
     /^(?:set\s+|change\s+)?(?:the\s+)?(?:cycle\s+|cycling\s+|background\s+)?interval\s+(?:to\s+)?(\d+(?:\.\d+)?)\s*(?:s|secs?|seconds?)?$/i.exec(line)
   if (interval !== null) {
     return { kind: 'interval', seconds: Math.min(3600, Math.max(1, Number(interval[1]))) }
+  }
+
+  if (/^(?:please\s+)?(?:select|choose|pick|browse)\s+(?:a\s+|an\s+|the\s+|my\s+)?(?:new\s+)?(?:background|wallpaper)s?(?:\s+(?:image|picture|photo))?(?:\s+please)?$/i.test(line)) {
+    return { kind: 'pick', what: 'wallpaper' }
+  }
+  // "select widgets", "add a kitty widget"; adding or removing needs "kitty": "add a widget" is someone's code.
+  if (
+    /^(?:please\s+)?(?:(?:select|choose|pick|manage)\s+(?:a\s+|some\s+|the\s+|my\s+)?(?:kitty\s+)?|(?:add|remove)\s+(?:a\s+|some\s+|the\s+)?kitty\s+)widgets?(?:\s+please)?$/i.test(line)
+  ) {
+    return { kind: 'pick', what: 'widgets' }
+  }
+  if (/^(?:please\s+)?(?:arrange|edit|move|organi[sz]e)\s+(?:the\s+|my\s+)?(?:kitty\s+)?widgets(?:\s+please)?$/i.test(line)) {
+    return { kind: 'arrange' }
   }
 
   const brightness = parseLevel(line, 'brightness', String.raw`dim|darken`, String.raw`brighten|lighten`, String.raw`darker|dimmer`, String.raw`brighter|lighter`)

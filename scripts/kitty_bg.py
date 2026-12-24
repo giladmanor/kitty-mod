@@ -24,6 +24,16 @@ Usage:
                                                  # an SVG template over the background, under the text;
                                                  # --breathe keeps it playing, KEY going 0 -> 1 -> 0 each period
   kitty_bg.py --pid PID --cache DIR overlay --slot NAME --clear
+  kitty_bg.py --pid PID --cache DIR overlay ... [--units cells] [--front] [--raw]
+                                                 # margins in cells; --front draws over the text (arranging);
+                                                 # --raw takes the SVG as it is, no expressions (program widgets)
+  kitty_bg.py --pid PID --cache DIR place '{"SLOT": {"corner": "tl", "x": 3, "y": 2}}' [--front]
+                                                 # move drawn overlays (cells from a corner), no pixels sent
+  kitty_bg.py --pid PID --cache DIR drawn        # the overlay slots drawn on this terminal
+  kitty_bg.py --pid PID --cache DIR geometry     # {"cols", "rows", "xpixels", "ypixels"}
+  kitty_bg.py --cache DIR thumbs IMAGE...        # a small PNG of each, as a JSON list (null: unreadable)
+  kitty_bg.py --cache DIR render FILE.svg [--set k=v ...] [--raw] --size W [--height H]
+                                                 # one SVG to a PNG file (a widget's preview); prints its path
   kitty_bg.py transitions                        # the transition names, one per line
   kitty_bg.py list DIR [--recursive]             # the images in DIR, one absolute path per line
   kitty_bg.py adopt ROOT DEST                    # copy images added to earlier versions' folders into DEST
@@ -88,6 +98,8 @@ IMAGE_EXTENSIONS = ('.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif', '.heic', '
 # Overlays (the token gauge) sit above the background, still under the cells' backgrounds.
 Z_INDEX = -1073741900
 OVERLAY_Z = -1073741830
+FRONT_Z = 1  # over the text: while the widgets are being arranged
+THUMB_SIZE = (390, 210)
 
 IDS = (4242, 4243)  # the background: two image ids, swapped on every frame so a new frame lands before the old one goes
 SLOT_BASE = 4300    # overlay slots: a block of SLOT_IDS ids each, in the order slots were first drawn (slots.json)
@@ -205,12 +217,18 @@ def background_keys(width, height, cols, rows, image_id):
     return f'a=T,f=24,s={width},v={height},i={image_id},p=1,c={cols},r={rows},C=1,z={Z_INDEX}'
 
 
-def overlay_spot(size, geometry, corner, margin, margin_x, height=None):
+def overlay_spot(size, geometry, corner, margin, margin_x, height=None, units='px'):
     """The cell and pixel offset of a `size` x `height` overlay (square by default) `margin_x` px from its side,
     `margin` from top/bottom."""
     cols, rows, xpixels, ypixels = geometry
     cell_w, cell_h = max(1, xpixels // cols), max(1, ypixels // rows)
     height = size if height is None else height
+    if units == 'cells':
+        # Whole cells from the corner, as the module's `spotToCell` works them out.
+        wide, tall = -(-size // cell_w), -(-height // cell_h)
+        col = margin_x if 'l' in corner else cols - margin_x - wide
+        row = margin if 't' in corner else rows - margin - tall
+        return max(0, min(rows - tall, row)), max(0, min(cols - wide, col)), 0, 0
     x = margin_x if 'l' in corner else xpixels - margin_x - size
     y = margin if 't' in corner else ypixels - margin - height
     x, y = max(0, x), max(0, y)
@@ -218,9 +236,14 @@ def overlay_spot(size, geometry, corner, margin, margin_x, height=None):
     return row, col, x - col * cell_w, y - row * cell_h
 
 
-def overlay_place_keys(spot, image_id):
+def overlay_place_keys(spot, image_id, front=False):
     _, _, dx, dy = spot
-    return f'i={image_id},p=1,X={dx},Y={dy},C=1,z={OVERLAY_Z}'
+    return f'i={image_id},p=1,X={dx},Y={dy},C=1,z={FRONT_Z if front else OVERLAY_Z}'
+
+
+def state_spot(state, geometry):
+    return overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'],
+                        state.get('height'), state.get('units', 'px'))
 
 
 # ---------------------------------------------------------------------------
@@ -427,8 +450,16 @@ def slot_ids(cache, slot, register=True):
     return list(range(base, base + SLOT_IDS))
 
 
-def overlay_states(cache):
-    return sorted(glob.glob(os.path.join(cache, 'overlay-*.json')))
+def screen_dir(cache, tty):
+    """What is on one terminal (its image, overlays and loops): every session has its own, so none
+    re-places or clears another's. Only the stills, the slot ids and the last image are shared."""
+    path = os.path.join(cache, 'screens', re.sub(r'[^A-Za-z0-9]+', '-', tty).strip('-'))
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def overlay_states(screen):
+    return sorted(glob.glob(os.path.join(screen, 'overlay-*.json')))
 
 
 def read_json(path, default=None):
@@ -468,7 +499,7 @@ def stop_loop(cache, slot):
 def loop_command(args, tty, cache):
     """Play a slot's breath over and over (placements only: the frames are in the terminal already),
     until stopped or Claude Code is gone."""
-    state = read_json(os.path.join(cache, f'overlay-{args.slot}.json'), {})
+    state = read_json(os.path.join(screen_dir(cache, tty), f'overlay-{args.slot}.json'), {})
     loop = state.get('loop')
     if not loop:
         return
@@ -488,8 +519,7 @@ def loop_command(args, tty, cache):
                 size_now = window_size(tty)
                 if size_now != geometry:
                     geometry = size_now
-                    spot = overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'],
-                                       state.get('height'))
+                    spot = state_spot(state, geometry)
                 term.write(at_cell(spot[0], spot[1], apc(f'a=p,{overlay_place_keys(spot, frame)}') +
                                    delete(previous, free=False)))
                 previous = frame
@@ -500,8 +530,9 @@ def loop_command(args, tty, cache):
 
 
 def overlay_command(args, tty, cache):
-    looped = stop_loop(cache, args.slot)
-    state_path = os.path.join(cache, f'overlay-{args.slot}.json')
+    screen = screen_dir(cache, tty)
+    looped = stop_loop(screen, args.slot)
+    state_path = os.path.join(screen, f'overlay-{args.slot}.json')
     state = read_json(state_path, {})
     if args.clear:
         ids = slot_ids(cache, args.slot, register=False)
@@ -527,8 +558,8 @@ def overlay_command(args, tty, cache):
     count = max(1, min(120, round(args.seconds * args.fps))) if animated else 1
     breath = max(2, min(SLOT_IDS - 2, round(args.period * args.loop_fps))) if args.breathe else 0
     try:
-        svgs = []
-        for index in range(count):
+        svgs = [template] if args.raw else []
+        for index in range(0 if args.raw else count):
             eased = 1 - (1 - (index + 1) / count) ** 3
             svgs.append(fill_template(template, {**end,
                                                  **{k: start[k] + (end[k] - start[k]) * eased for k in animated}}))
@@ -540,7 +571,7 @@ def overlay_command(args, tty, cache):
 
     margin_x = args.margin if args.margin_x is None else args.margin_x
     geometry = window_size(tty)
-    spot = overlay_spot(args.size, geometry, args.corner, args.margin, margin_x, height)
+    spot = overlay_spot(args.size, geometry, args.corner, args.margin, margin_x, height, args.units)
     term = Terminal(tty)
     previous = state.get('id')
     old_loop = state.get('loop', {}).get('ids', [])
@@ -553,14 +584,14 @@ def overlay_command(args, tty, cache):
             drop = ''.join(delete(i) for i in ([previous] if previous is not None else []) + old_loop)
             old_loop = []
             term.write(at_cell(spot[0], spot[1],
-                               term.transmit(data, f'a=T,{image_keys(fmt, args.size, height)},{overlay_place_keys(spot, image_id)}')
+                               term.transmit(data, f'a=T,{image_keys(fmt, args.size, height)},{overlay_place_keys(spot, image_id, args.front)}')
                                + drop))
             previous = image_id
             delay = start_time + (index + 1) * interval - time.monotonic()
             if delay > 0 and index < count - 1:
                 time.sleep(delay)
         new_state = {'size': args.size, 'height': height, 'corner': args.corner, 'margin': args.margin, 'margin_x': margin_x,
-                     'id': previous}
+                     'id': previous, 'units': args.units}
         if breath:
             # One breath, sent once (a=t: data only) to ids of its own; a process of its own places them in turn.
             loop_ids = ids[2:2 + breath]
@@ -575,23 +606,98 @@ def overlay_command(args, tty, cache):
             [sys.executable, os.path.abspath(__file__), '--pid', str(args.pid), '--cache', cache, '--tty', tty,
              'loop', '--slot', args.slot],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-        with open(os.path.join(cache, f'loop-{args.slot}.pid'), 'w') as f:
+        with open(os.path.join(screen, f'loop-{args.slot}.pid'), 'w') as f:
             f.write(str(child.pid))
     print(f'overlay {os.path.basename(args.template)}{" (breathing)" if breath else ""}')
 
 
-def refresh_overlays(term, cache, geometry):
+def place_command(args, tty, cache):
+    """Move drawn overlays: placements only, so it is quick enough to follow a drag."""
+    spots = json.loads(args.spots)
+    geometry = window_size(tty)
+    commands = []
+    for slot, place in spots.items():
+        path = os.path.join(screen_dir(cache, tty), f'overlay-{slot_name(slot)}.json')
+        state = read_json(path)
+        if not state or 'id' not in state or place.get('corner') not in ('tl', 'tr', 'bl', 'br'):
+            continue
+        if state.get('loop'):
+            stop_loop(screen_dir(cache, tty), slot)
+            state.pop('loop')
+        state.update(corner=place['corner'], margin=int(place['y']), margin_x=int(place['x']), units='cells')
+        write_json(path, state)
+        spot = state_spot(state, geometry)
+        commands.append(at_cell(spot[0], spot[1], apc(f'a=p,{overlay_place_keys(spot, state["id"], args.front)}')))
+    if commands:
+        term = Terminal(tty)
+        try:
+            term.write(''.join(commands))
+        finally:
+            term.close()
+    print(f'placed {len(commands)}')
+
+
+def thumb_path(cache, key):
+    folder = os.path.join(cache, 'thumbs')
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, f'{hashlib.sha1(key).hexdigest()[:16]}.png')
+
+
+def thumbnail(image, cache):
+    """A cover-cropped small PNG of an image, kept by path and time; None when it cannot be read."""
+    width, height = THUMB_SIZE
+    try:
+        image = os.path.abspath(os.path.expanduser(image))
+        out = thumb_path(cache, f'{image}|{os.stat(image).st_mtime_ns}'.encode())
+        if not os.path.exists(out):
+            tmp = f'{out}.{os.getpid()}.tmp.png'
+            done = subprocess.run(
+                ['ffmpeg', '-nostdin', '-y', '-loglevel', 'error', '-i', image, '-vf',
+                 f'scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height}',
+                 '-frames:v', '1', tmp], capture_output=True)
+            if done.returncode != 0:
+                return None
+            os.replace(tmp, out)
+        return out
+    except OSError:
+        return None
+
+
+def render_command(args, cache):
+    if not os.path.isfile(args.template):
+        fail(f'no such file: {args.template}')
+    height = args.size if args.height is None else args.height
+    if not (16 <= args.size <= 1024 and 16 <= height <= 1024):
+        fail('--size and --height must be 16 to 1024')
+    with open(args.template) as f:
+        svg = f.read()
+    if not args.raw:
+        try:
+            svg = fill_template(svg, parse_values(args.set))
+        except TemplateError as error:
+            fail(f'{os.path.basename(args.template)}: {error}')
+    out = thumb_path(cache, f'{args.size}x{height}|{svg}'.encode())
+    if not os.path.exists(out):
+        data, fmt = next(iter(render_svgs([svg], args.size, height)))
+        if fmt != 100:
+            fail('no PNG renderer for previews: brew install librsvg')
+        with open(out, 'wb') as f:
+            f.write(data)
+    print(out)
+
+
+def refresh_overlays(term, screen, geometry):
     """Re-place every overlay at its corner (a resize moves it): the image is in the terminal already."""
     done = False
-    for path in overlay_states(cache):
+    for path in overlay_states(screen):
         state = read_json(path)
         if not state or 'id' not in state:
             continue
         if state.get('loop'):
             done = True  # its loop re-places it every frame, at the new size too
             continue
-        spot = overlay_spot(state['size'], geometry, state['corner'], state['margin'], state['margin_x'],
-                                       state.get('height'))
+        spot = state_spot(state, geometry)
+        # Always back under the text: a reload in the middle of arranging must not leave them over it.
         term.write(at_cell(spot[0], spot[1], apc(f'a=p,{overlay_place_keys(spot, state["id"])}')))
         done = True
     return done
@@ -741,17 +847,28 @@ def prune(cache, keep):
                 shutil.rmtree(folder, ignore_errors=True)
     for path in glob.glob(os.path.join(cache, 'ovl-*.rgba')):  # older versions' overlay frames
         os.remove(path)
-    for path in (os.path.join(cache, 'overlay.json'), os.path.join(cache, 'gauge.json')):
+    # `overlay-*.json` here is from before each terminal had its own folder.
+    for path in (os.path.join(cache, 'overlay.json'), os.path.join(cache, 'gauge.json'),
+                 *glob.glob(os.path.join(cache, 'overlay-*.json'))):
         if os.path.exists(path):
             os.remove(path)
 
 
-def load_state(cache):
-    return read_json(os.path.join(cache, 'state.json'), {})
+LAST_KEYS = ('image', 'brightness', 'blur')
 
 
-def save_state(cache, state):
-    write_json(os.path.join(cache, 'state.json'), state)
+def load_state(cache, screen):
+    """This terminal's background; one not drawn on yet gets the last image shown anywhere."""
+    state = read_json(os.path.join(screen, 'state.json'))
+    if state is None:
+        last = read_json(os.path.join(cache, 'state.json'), {})
+        state = {k: last[k] for k in LAST_KEYS if k in last}
+    return state
+
+
+def save_state(cache, screen, state):
+    write_json(os.path.join(screen, 'state.json'), state)
+    write_json(os.path.join(cache, 'state.json'), {k: state[k] for k in LAST_KEYS if k in state})
 
 
 def main():
@@ -777,7 +894,7 @@ def main():
         return
 
     parser = argparse.ArgumentParser()
-    parser.add_argument('--pid', required=True, type=int)
+    parser.add_argument('--pid', type=int)
     parser.add_argument('--cache', required=True)
     parser.add_argument('--tty', help='the terminal device (default: the one of --pid)')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -792,6 +909,19 @@ def main():
     refresh.add_argument('--overlays-only', dest='overlays_only', action='store_true',
                          help='re-place the overlays, not the background (a project shows its own image next)')
     sub.add_parser('clear')
+    sub.add_parser('geometry')
+    sub.add_parser('drawn')  # the overlay slots on this terminal, one per line
+    place = sub.add_parser('place')
+    place.add_argument('spots')
+    place.add_argument('--front', action='store_true')
+    thumbs = sub.add_parser('thumbs')
+    thumbs.add_argument('images', nargs='*')
+    render = sub.add_parser('render')
+    render.add_argument('template')
+    render.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
+    render.add_argument('--raw', action='store_true')
+    render.add_argument('--size', type=int, default=150)
+    render.add_argument('--height', type=int)
     overlay = sub.add_parser('overlay')
     overlay.add_argument('template', nargs='?')
     overlay.add_argument('--set', action='append', default=[], metavar='KEY=VALUE')
@@ -805,6 +935,9 @@ def main():
     overlay.add_argument('--margin-x', dest='margin_x', type=int)
     overlay.add_argument('--corner', choices=('tr', 'tl', 'br', 'bl'), default='tr')
     overlay.add_argument('--clear', action='store_true')
+    overlay.add_argument('--units', choices=('px', 'cells'), default='px')
+    overlay.add_argument('--front', action='store_true')
+    overlay.add_argument('--raw', action='store_true')
     overlay.add_argument('--breathe', metavar='KEY')
     overlay.add_argument('--period', type=float, default=2)
     overlay.add_argument('--loop-fps', dest='loop_fps', type=float, default=8)
@@ -813,7 +946,22 @@ def main():
     args = parser.parse_args()
 
     os.makedirs(args.cache, exist_ok=True)
+    if args.command == 'thumbs':
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            print(json.dumps(list(pool.map(lambda image: thumbnail(image, args.cache), args.images))))
+        return
+    if args.command == 'render':
+        render_command(args, args.cache)
+        return
+    if args.pid is None:
+        fail('--pid is needed')
     tty = args.tty or find_tty(args.pid)
+    if args.command == 'geometry':
+        print(json.dumps(dict(zip(('cols', 'rows', 'xpixels', 'ypixels'), window_size(tty)))))
+        return
+    if args.command == 'place':
+        place_command(args, tty, args.cache)
+        return
     if args.command == 'overlay':
         if args.fps <= 0 or args.loop_fps <= 0 or args.seconds < 0 or args.period <= 0:
             fail('--fps, --loop-fps and --period must be above 0, --seconds 0 or more')
@@ -822,14 +970,19 @@ def main():
     if args.command == 'loop':
         loop_command(args, tty, args.cache)
         return
-    state = load_state(args.cache)
+    screen = screen_dir(args.cache, tty)
+    if args.command == 'drawn':
+        for path in overlay_states(screen):
+            print(os.path.basename(path)[len('overlay-'):-len('.json')])
+        return
+    state = load_state(args.cache, screen)
     current_id = state.get('id')
 
     if args.command == 'clear':
-        for pid_file in glob.glob(os.path.join(args.cache, 'loop-*.pid')):
-            stop_loop(args.cache, os.path.basename(pid_file)[len('loop-'):-len('.pid')])
+        for pid_file in glob.glob(os.path.join(screen, 'loop-*.pid')):
+            stop_loop(screen, os.path.basename(pid_file)[len('loop-'):-len('.pid')])
         ids = list(IDS)
-        for path in overlay_states(args.cache):
+        for path in overlay_states(screen):
             slot_state = read_json(path, {})
             slot = os.path.basename(path)[len('overlay-'):-len('.json')]
             block = slot_ids(args.cache, slot, register=False) or []
@@ -839,14 +992,14 @@ def main():
         term.write(''.join(delete(i) for i in dict.fromkeys(ids)))
         term.close()
         # Keep which image it was, so the next session can bring it back.
-        save_state(args.cache, {k: state[k] for k in ('image', 'brightness', 'blur') if k in state})
+        save_state(args.cache, screen, {k: state[k] for k in LAST_KEYS if k in state})
         print('cleared')
         return
 
     if args.command == 'refresh':
         term = Terminal(tty)
         try:
-            overlaid = refresh_overlays(term, args.cache, window_size(tty))
+            overlaid = refresh_overlays(term, screen, window_size(tty))
         finally:
             term.close()
         if args.overlays_only or not state.get('image') or not os.path.isfile(state['image']):
@@ -898,7 +1051,7 @@ def main():
         term.close()
 
     prune(args.cache, {to_raw})
-    save_state(args.cache, {'image': image, 'raw': to_raw, 'size': [width, height], 'id': next_id,
+    save_state(args.cache, screen, {'image': image, 'raw': to_raw, 'size': [width, height], 'id': next_id,
                             'brightness': brightness, 'blur': blur})
     print(f'showing {image}')
 

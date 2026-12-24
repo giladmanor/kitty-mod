@@ -28,9 +28,18 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - `add kitty label` / `remove kitty label` (or `show|hide the background label`, `… watermark`)
   - `set the kitty label to <text>`: show your own text instead of the repo's name (up to 60 characters); `reset the kitty label` goes back to the name
 - **Remembered per directory** (available now): each directory (the session's project root) keeps its own setup: the background image, or the cycle and where it was, brightness, blur, transition, gauges on or off, and the label. A new session there, or one after `/clear` or a restart, opens with that setup. A directory that has none yet starts from the last setup used anywhere (and the options below), and keeps its own from then on. The setups are small JSON files in the mod's data folder (`kitty/projects/<name>-<hash>.json`), not in the repo, so nothing shows up in `git status`. Deleting one resets that directory.
+- **Choose a wallpaper from thumbnails** (available now): `select a wallpaper` (or `choose|pick|browse backgrounds`) opens a full-window, scrollable grid of numbered thumbnails of your images folder (up to 200). Click a picture, or type its number and press Enter. `Cancel`, `cancel` or Esc closes it and changes nothing.
+- **Widgets** (available now): the three gauges, the label, and any program that draws an SVG.
+  - `select widgets` (or `add a kitty widget`) opens the same kind of grid with a preview of each. Click the previews or type numbers to add (✓) or take away, then `Arrange` (or an empty Enter).
+  - **Arranging** (edit mode): the chosen widgets come in front of the text. Drag them with the mouse, or press Space to select one and move it with the arrows (Shift for 5 cells). A widget with controls shows its buttons at the top (the clock has 12/24h). `Done`, Enter, Esc or typing `done` puts them back behind the text, over the wallpaper. `arrange widgets` comes back to this at any time. Opened by typing that, the view starts beside the chat: click it once and it fills the window.
+  - While arranging, no widget refreshes. Behind the text (background mode), each program widget runs on its own timer, as often as it asks.
+  - Places are kept as cells from the nearest corner, per directory, so a resize keeps each widget by its corner.
+  - Shipped: **Clock**, **Git status** and **System** (CPU load and disk space), in [`widgets/`](widgets/).
+
+  ![The clock, git status and system widgets, two gauges and the label](docs/screenshots/widgets.png)
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
-- **Pointer UI** (planned): clicks and mouse movement over an image, with sub-cell positions.
+- **Pointer UI over images** (planned): clicks on a picture itself, with sub-cell positions.
 
 ## Screenshots
 
@@ -101,6 +110,36 @@ Put them in the mod's **data folder**, not in the mod's install folder: `~/.clau
 
 Images already added to an earlier version's folder are carried over: at session start the mod copies every image it finds in an older version's `background-images/` (or its top folder) that it did not ship into your data folder, and says how many. It only copies; it never deletes or overwrites. A saved setup or cycle that pointed at the old folder finds the same file names in the new folders. If Claude Code has already removed the old version's folder, those images are gone from there; restore them into the data folder.
 
+## Writing a widget
+
+A widget is a folder with a `widget.json` and a program. Put yours in the mod's data folder, `~/.claude/plugins/data/kitty-mod-<marketplace>/widgets/<name>/` (kept across updates; `<name>` is lowercase letters, digits and dashes). A folder there replaces a shipped widget of the same name.
+
+```json
+{
+  "title": "Clock",
+  "description": "The time and date",
+  "width": 280,
+  "height": 110,
+  "every": 5,
+  "command": ["python3", "widget.py"],
+  "actions": [{ "id": "hours", "label": "Clock: 12/24h" }]
+}
+```
+
+`width` and `height` are pixels on screen (16 to 1024). `every` is how many seconds between runs (1 to 86400). `command` is run in the widget's folder, with no shell. It gets one JSON object on stdin:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `width`, `height` | the widget's own |
+| `mode` | `background`, `edit` (arranging) or `preview` (the picker) |
+| `action` | the `id` of the button just pressed, else absent |
+| `root` | the session's project folder |
+| `state_dir` | a folder for the widget's own settings |
+
+It prints an SVG, or `{"svg": "<svg …>", "every": 30}` to change its own pace. The SVG is drawn as it is (no template expressions). A program that fails is reported once and stops until the next session or selection.
+
+A widget's program runs with your rights, like any script you run. The mod only loads widgets from its own folder and its data folder, never from the project you are working in.
+
 ## How it works
 
 Claude Code has no element that draws a real image under its text, so the mod runs a small helper, [`scripts/kitty_bg.py`](scripts/kitty_bg.py), that writes kitty graphics commands straight to Claude Code's terminal. It finds the terminal from Claude Code's process id and reads the window's size in pixels. With `ffmpeg` it scales the image to cover the window, crops the centre, blurs and dims it, then caches the result as raw RGB (the newest prepared images are kept, up to 48 MB; these stills and a little JSON state are the only files the mod writes). It places that at the top-left cell, scaled to the whole window, at a z-index below −1,073,741,824, which draws it under the cells' own background colours: plain cells show the image, while the selection highlight and coloured rows draw over it. Each placement is one write: save the cursor, place, restore the cursor. Every command asks the terminal not to answer (`q=2`), so nothing lands in Claude Code's input.
@@ -113,13 +152,17 @@ A transition is a run of frames made by `ffmpeg`'s `xfade` filter and streamed f
 
 The module ([`hooks/register.tsx`](hooks/register.tsx)) decides what to show and when: the last image shown (else the starting image) when the session starts, the same image again when the fullscreen layout reports a new window size, and the prompt commands above. It clears the images when the session ends, and keeps the directory's setup, so the next session there brings it back. `/clear` is not an end for the pictures: Claude Code ends the conversation but no new session start follows, so the mod keeps everything running (cycle, gauges, label) and, half a second later, sends the background again and redraws the gauges and the label; the context gauge goes back to empty.
 
+The pickers and the arranging view are panes asked to fill the window (`placement: "full"`). Thumbnails are small PNGs the terminal reads from the mod's cache. Dragging happens in a `Client` region ([`hooks/arrange.ts`](hooks/arrange.ts)) that draws a box per widget, while the helper's `place` command moves the pictures themselves over the text (`z=1`) without sending pixels again. The boxes only sit on the pictures when the pane fills the window, which the engine allows for a pane opened by a press (`Arrange`) or clicked after a typed command; outside the fullscreen layout the boxes are drawn as a scaled map. Each terminal keeps its own record of what is drawn on it (`kitty/screens/<tty>/`), so sessions do not re-send or clear each other's pictures.
+
 ## Tests
 
 ```
 python3 -m unittest discover -s tests -v
 ```
 
-`tests/test_kitty_bg.py` runs the helper against a pseudo-terminal and checks every byte it writes: only graphics commands, all silent (`q=2`), cursor saved and restored, pixels through shared memory (and that none is left behind) or inline, no frame files on disk, template expressions closed to Python, bad input failing cleanly with nothing written, the breathing loop sending no pixels and ending with Claude Code, a stale pid file killing nothing else, and the CPU a breathing gauge costs. `tests/test_prompts.py` checks which prompts the mod answers itself, and that ordinary requests ("make the button brighter", "shuffle the array") still reach Claude.
+`tests/test_kitty_bg.py` runs the helper against a pseudo-terminal and checks every byte it writes: only graphics commands, all silent (`q=2`), cursor saved and restored, pixels through shared memory (and that none is left behind) or inline, no frame files on disk, template expressions closed to Python, bad input failing cleanly with nothing written, the breathing loop sending no pixels and ending with Claude Code, a stale pid file killing nothing else, the arranging commands (placements only, cells, over and back under the text), and the CPU a breathing gauge costs. `tests/test_prompts.py` checks which prompts the mod answers itself, and that ordinary requests ("make the button brighter", "shuffle the array") still reach Claude.
+
+`claude plugin test .` mounts the pickers and the arranging pane against a fake engine: choosing by number and by click, cancelling, dragging, and widgets leaving their timers while arranged.
 
 ## License
 

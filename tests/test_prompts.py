@@ -36,6 +36,11 @@ TAKEN = {
     'set the kitty label to "Client work"': {'kind': 'label', 'on': True, 'text': 'Client work'},
     'change the background label to Notes v2.': {'kind': 'label', 'on': True, 'text': 'Notes v2.'},
     'reset the kitty label': {'kind': 'label', 'on': True, 'text': ''},
+    'select a wallpaper': {'kind': 'pick', 'what': 'wallpaper'},
+    'choose background': {'kind': 'pick', 'what': 'wallpaper'},
+    'select widgets': {'kind': 'pick', 'what': 'widgets'},
+    'add a kitty widget': {'kind': 'pick', 'what': 'widgets'},
+    'arrange widgets': {'kind': 'arrange'},
 }
 
 PASSED_ON = [
@@ -59,6 +64,10 @@ PASSED_ON = [
     'set the label to Submit',
     'remove the watermark from the image',
     'hide the label on mobile',
+    'add a widget',
+    'select the widget in the Flutter tree',
+    'move the widgets into a row',
+    'choose a background color for the header',
 ]
 
 
@@ -66,10 +75,13 @@ def run_module(expression):
     """Runs hooks/register.tsx under node and returns the JSON value of `expression`."""
     with open(os.path.join(ROOT, 'hooks', 'register.tsx')) as f:
         source = f.read()
-    source = source.replace("import type { EngineInterface, Register } from 'claude-code'", '')
+    source = source.replace("import type { EngineInterface, Register, RenderElement } from 'claude-code'", '')
     source = source.replace('export const register', 'const register')
+    source = source.replace("from './views'", "from './views.ts'").replace("from './widgets'", "from './widgets.ts'")
     source += f'\nPromise.resolve({expression}).then(value => console.log(JSON.stringify(value)))\n'
     with tempfile.TemporaryDirectory() as folder:
+        for name in ('views.ts', 'widgets.ts'):
+            shutil.copy(os.path.join(ROOT, 'hooks', name), folder)
         path = os.path.join(folder, 'register.ts')
         with open(path, 'w') as f:
             f.write(source)
@@ -208,7 +220,7 @@ FAKE_ENGINE = r'''
     fs: { read: async () => { throw new Error('none') }, write: async () => {}, exists: async () => false,
           list: async () => [], remove: async () => {} },
     config: { list: async () => [], set: async () => ({}) },
-    ui: { toast: () => {}, log: () => {} },
+    ui: { toast: () => {}, log: () => {}, close: async () => {}, invalidate: () => {} },
   }
   register(on, {})
   const settle = () => new Promise(r => setTimeout(r, 50))
@@ -235,7 +247,7 @@ class ClearKeepsTheGraphics(unittest.TestCase):
 
     def test_start_draws_everything(self):
         self.assertEqual(sorted(set(self.calls['started'])),
-                         ['adopt', 'overlay context', 'overlay label', 'overlay session', 'overlay weekly', 'refresh'])
+                         ['adopt', 'drawn', 'overlay context', 'overlay label', 'overlay session', 'overlay weekly', 'refresh'])
 
     def test_clear_redraws_and_wipes_nothing(self):
         cleared = self.calls['cleared']

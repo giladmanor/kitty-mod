@@ -41,6 +41,9 @@ TAKEN = {
     'select widgets': {'kind': 'pick', 'what': 'widgets'},
     'add a kitty widget': {'kind': 'pick', 'what': 'widgets'},
     'arrange widgets': {'kind': 'arrange'},
+    'clock in': {'kind': 'clock', 'action': 'in'},
+    'Clock out.': {'kind': 'clock', 'action': 'out'},
+    'clock report': {'kind': 'clock', 'action': 'report'},
 }
 
 PASSED_ON = [
@@ -68,6 +71,9 @@ PASSED_ON = [
     'select the widget in the Flutter tree',
     'move the widgets into a row',
     'choose a background color for the header',
+    'clock in the timestamp on each request',
+    'what does clock out mean in the datasheet?',
+    'add a clock report to the dashboard',
 ]
 
 

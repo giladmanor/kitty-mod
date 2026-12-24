@@ -30,7 +30,14 @@ function engine(on: Parameters<Parameters<typeof test>[1]>[1]) {
     const argv = e.argv
     ran.push(argv)
     const words = argv.join(' ')
-    const stdout = words.includes(' geometry')
+    const stdout = words.includes('hours/widget.py')
+      ? argv[2] === 'report'
+        ? JSON.stringify({
+            project: 'repo', since: '09:00', notes: [],
+            periods: [{ title: 'This week', total: '3h 00m  (3.00 h)', days: [['Mon 01 Dec', '3h 00m  (3.00 h)']] }],
+          })
+        : 'Clocked in at 09:00.'
+      : words.includes(' geometry')
       ? '{"cols":120,"rows":40,"xpixels":1200,"ypixels":800}'
       : words.includes(' thumbs ')
         ? '["/t/a.png","/t/b.png"]'
@@ -198,4 +205,26 @@ test('after Done the gauges are under the text again', async ($, on) => {
   await settle()
   expect(session().at(-1)!.includes('--front')).toBe(false)
   expect(session().at(-1)!.includes('--clear')).toBe(false)
+})
+
+test('clock report opens a pane with the totals, and Close shuts it', async ($, on) => {
+  const { box } = engine(on)
+
+  await $.prompt.submit({ text: 'clock report' })
+  await settle()
+  expect(box.text).toBe('')
+  const ui = await $.ui.mount(pane('kitty-hours'))
+  expect((await ui.find({ type: 'Text', text: /This week: 3h 00m/ })) !== undefined).toBe(true)
+  await ui.press({ key: 'close' })
+  await settle()
+  await ui.unmount()
+})
+
+test('clock in runs the hours program in the project', async ($, on) => {
+  const { ran } = engine(on)
+
+  await $.prompt.submit({ text: 'clock in' })
+  await settle()
+  const run = ran.find(argv => argv.some(part => part.endsWith('/widgets/hours/widget.py')))!
+  expect(run.slice(2)).toEqual(['in', '/repo'])
 })

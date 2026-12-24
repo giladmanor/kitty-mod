@@ -1,0 +1,9 @@
+{
+  "title": "Hours",
+  "description": "Time clocked on this project today",
+  "width": 490,
+  "height": 36,
+  "every": 30,
+  "place": { "corner": "tr", "x": 50, "y": 10 },
+  "command": ["python3", "widget.py"]
+}

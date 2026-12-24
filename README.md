@@ -37,6 +37,14 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - Shipped: **Clock**, **Git status** and **System** (CPU load and disk space), in [`widgets/`](widgets/).
 
   ![The clock, git status and system widgets, two gauges and the label](docs/screenshots/widgets.png)
+- **Time tracking** (available now): count the hours you work on a project, to bill a customer or for yourself.
+  - `clock in` starts the clock and `clock out` stops it. Clocking in adds the **Hours** widget to that project: one line behind the text, just above the gauges, with 🟢 to its left while clocked in and ⚫ when out. It reads `clocking today: 3h 25m` while clocked in, `clocked today 3h 25m` after clocking out, and `Clocked last time 3 days ago` when nothing was clocked today. Drag it with `arrange widgets`, or remove it with `select widgets`.
+  - `clock report` opens a pane with this week (from Monday) and this month, day by day, in hours and minutes and in decimal hours. It opens beside the chat: click it to fill the window. `Close` or Esc closes it.
+  - The log is `.kitty-hours.csv` at the repo's top folder (the project folder outside git): one `start,end` line per session, with the time zone, so you can read, correct or import it. It is listed in `.git/info/exclude`, so it stays out of git without changing any committed file; `git add -f .kitty-hours.csv` if you do want it committed.
+  - Clocking in or out also lists the log in the project's `.claudeignore` (created if missing). Claude Code itself does not currently enforce that file; to stop Claude reading the log, add `"Read(./.kitty-hours.csv)"` to `permissions.deny` in the project's settings.
+  - The clock keeps running when Claude Code is closed, until you `clock out`; the report warns when it has run for over 12 hours. A session over midnight counts on both days.
+
+  ![The hours widget's line while clocked in](docs/screenshots/hours.png)
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
 - **Pointer UI over images** (planned): clicks on a picture itself, with sub-cell positions.
@@ -126,7 +134,7 @@ A widget is a folder with a `widget.json` and a program. Put yours in the mod's 
 }
 ```
 
-`width` and `height` are pixels on screen (16 to 1024). `every` is how many seconds between runs (1 to 86400). `command` is run in the widget's folder, with no shell. It gets one JSON object on stdin:
+`width` and `height` are pixels on screen (16 to 1024). An optional `place`, such as `{"corner": "bl", "x": 40, "y": 110}` (`tl`, `tr`, `bl` or `br`, then pixels from that corner), says where the widget goes until it is dragged. `every` is how many seconds between runs (1 to 86400). `command` is run in the widget's folder, with no shell. It gets one JSON object on stdin:
 
 | Field | Meaning |
 | --- | --- |
@@ -162,7 +170,7 @@ python3 -m unittest discover -s tests -v
 
 `tests/test_kitty_bg.py` runs the helper against a pseudo-terminal and checks every byte it writes: only graphics commands, all silent (`q=2`), cursor saved and restored, pixels through shared memory (and that none is left behind) or inline, no frame files on disk, template expressions closed to Python, bad input failing cleanly with nothing written, the breathing loop sending no pixels and ending with Claude Code, a stale pid file killing nothing else, the arranging commands (placements only, cells, over and back under the text), and the CPU a breathing gauge costs. `tests/test_prompts.py` checks which prompts the mod answers itself, and that ordinary requests ("make the button brighter", "shuffle the array") still reach Claude.
 
-`claude plugin test .` mounts the pickers and the arranging pane against a fake engine: choosing by number and by click, cancelling, dragging, and widgets leaving their timers while arranged.
+`claude plugin test .` mounts the pickers and the arranging pane against a fake engine: choosing by number and by click, cancelling, dragging, widgets leaving their timers while arranged, and the clock commands and report.
 
 ## License
 

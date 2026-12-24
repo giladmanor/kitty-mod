@@ -1,5 +1,5 @@
 import type { EngineInterface, Register, RenderElement } from 'claude-code'
-import { arrangeView, canvasMap, pickerView, type Block, type PickItem, type PickModel } from './views'
+import { arrangeView, canvasMap, hoursView, pickerView, type Block, type HoursReport, type PickItem, type PickModel } from './views'
 import {
   BUILTINS, GAUGE_IDS, cellToSpot, cellsOf, clampCell, parseChoice, parseManifest, parseOutput, pickNumber,
   pixelsToCell, spotToCell, type Cell, type Geometry, type Spot, type WidgetSpec,
@@ -41,6 +41,10 @@ import {
  * over the text, to be dragged (`arrange.ts`) until Done, then back under it.
  * Each program widget runs on its own timer, paused while arranging.
  * "select a wallpaper" opens the same kind of pane with thumbnails.
+ *
+ * "clock in", "clock out" and "clock report": the time worked on the project,
+ * logged and counted by `widgets/hours/widget.py`, whose widget is one line
+ * above the gauges, with a green or black circle.
  */
 
 const PLUGIN = 'kitty-mod'
@@ -58,6 +62,7 @@ const CLEAR_REDRAW_MS = 500
 // The full panes: choosing a wallpaper or widgets, and arranging the widgets.
 const PICK_PANE = 'kitty-pick'
 const ARRANGE_PANE = 'kitty-arrange'
+const HOURS_PANE = 'kitty-hours'
 // How long a dropped command takes to come back to the prompt box.
 const DROP_WAIT_MS = 50
 const DROP_TRIES = 6
@@ -174,6 +179,7 @@ type Runtime = {
   running: Set<string>
   picker: Omit<PickModel, 'columns'> | null
   editing: Editing | null
+  report: HoursReport | null
 }
 
 type CycleSpec = { images: string[]; index: number; where: string; shuffle?: boolean }
@@ -192,6 +198,7 @@ type Command =
   | { kind: 'label'; on: boolean; text?: string }
   | { kind: 'pick'; what: 'wallpaper' | 'widgets' }
   | { kind: 'arrange' }
+  | { kind: 'clock'; action: 'in' | 'out' | 'report' }
 
 export const register: Register = (on, options) => {
   const settings: Settings = {
@@ -233,6 +240,7 @@ export const register: Register = (on, options) => {
     running: new Set(),
     picker: null,
     editing: null,
+    report: null,
   }
 
   on('session.start', async ($, e, next) => {
@@ -264,6 +272,7 @@ export const register: Register = (on, options) => {
     stopWidgetTimers(st)
     st.editing = null
     st.picker = null
+    st.report = null
     st.labelDrawn = null
     await run(st, $, ['clear']).catch(() => undefined)
     return next(e)
@@ -315,6 +324,14 @@ export const register: Register = (on, options) => {
     })
   })
 
+  on('ui.render', { component: 'Pane', requestId: HOURS_PANE }, ($, e) => {
+    const el = $.ui.resolve(e)
+    if (st.report === null) {
+      return h(el.Text, { dimColor: true }, 'Say "clock report" again. Esc closes.') as RenderElement
+    }
+    return hoursView(el, st.report, { close: () => closeReport(st, $).catch(error => report($, error)) })
+  })
+
   on('ui.message', ($, e, next) => {
     if (e.requestId === ARRANGE_PANE && st.editing !== null) {
       const data = e.data as { done?: unknown; places?: Record<string, Cell> }
@@ -335,6 +352,9 @@ export const register: Register = (on, options) => {
         void redrawBackground(st, $).catch(error => report($, error))
       } else if (e.id === ARRANGE_PANE && st.editing !== null) {
         void finishArrange(st, $, false).catch(error => report($, error))
+      } else if (e.id === HOURS_PANE && st.report !== null) {
+        st.report = null
+        void redrawBackground(st, $).catch(error => report($, error))
       }
     }
     return closed
@@ -378,6 +398,13 @@ export const register: Register = (on, options) => {
         }
         void clearDropped($, e.text).catch(error => report($, error))
         return { drop: 'Arranging widgets: click the pane to fill the window, drag, then Done.' }
+      }
+
+      case 'clock': {
+        const said = await (command.action === 'report' ? openReport(st, $) : clockInOut(st, $, command.action))
+          .catch(error => `Hours: ${errorText(error)}`)
+        void clearDropped($, e.text).catch(error => report($, error))
+        return { drop: said }
       }
 
       case 'stop': {
@@ -1030,7 +1057,7 @@ async function drawWidget(st: Runtime, $: Dollar, spec: WidgetSpec, action?: str
       overlay($, [
         out.path, '--raw', '--slot', slotOf(spec.id), '--size', String(spec.width), '--height', String(spec.height),
         ...(block === undefined
-          ? placement(st.settings, spec.id, { corner: 'tl', marginX: 40, margin: 40 })
+          ? placement(st.settings, spec.id, spec.place ?? { corner: 'tl', marginX: 40, margin: 40 })
           : ['--units', 'cells', '--corner', 'tl', '--margin', String(block.row), '--margin-x', String(block.col), '--front']),
       ]),
     )
@@ -1088,6 +1115,49 @@ async function startWidgets(st: Runtime, $: Dollar): Promise<void> {
     }
   }
   await drawWidgets(st, $)
+}
+
+// ---------------------------------------------------------------------------
+// Hours: the shipped widget's program keeps the log and counts it.
+
+async function hours(st: Runtime, $: Dollar, action: 'in' | 'out' | 'report'): Promise<string> {
+  const root = st.root ?? (await $.session.root())
+  const { exitCode, stdout, stderr } = await $.process.run(
+    ['python3', `${$.plugin.root}/widgets/hours/widget.py`, action, root],
+    { timeoutMs: 20_000 },
+  )
+  if (exitCode !== 0) {
+    throw new Error(stderr.trim().split('\n').at(-1) || `exit ${exitCode}`)
+  }
+  return stdout.trim()
+}
+
+/** Clocks in or out, then shows today's total at once; clocking in adds the widget to this directory. */
+async function clockInOut(st: Runtime, $: Dollar, action: 'in' | 'out'): Promise<string> {
+  const said = await hours(st, $, action)
+  if (action === 'in' && !st.settings.widgets.includes('hours')) {
+    st.settings.widgets = [...st.settings.widgets, 'hours']
+    await saveProject(st, $)
+  }
+  st.specs = await loadSpecs($)
+  const spec = st.specs.find(spec => spec.id === 'hours')
+  if (spec !== undefined && isOn(st.settings, spec.id)) {
+    void drawWidget(st, $, spec).catch(error => report($, error))
+  }
+  return said
+}
+
+async function openReport(st: Runtime, $: Dollar): Promise<string> {
+  st.report = JSON.parse(await hours(st, $, 'report')) as HoursReport
+  await $.ui.open({ id: HOURS_PANE, title: 'Hours', focus: true, placement: 'full', closeOnEscape: true })
+  $.ui.invalidate('ui.render')
+  return 'Hours report opened. Esc closes it.'
+}
+
+async function closeReport(st: Runtime, $: Dollar): Promise<void> {
+  st.report = null
+  await $.ui.close({ id: HOURS_PANE })
+  await redrawBackground(st, $)
 }
 
 // ---------------------------------------------------------------------------
@@ -1279,7 +1349,7 @@ function blocksFor(st: Runtime, geometry: Geometry): Block[] {
       const size = cellsOf(spec, geometry)
       const spot = st.settings.layout[spec.id]
       const gauge = st.gauges.find(gauge => gauge.spec.slot === spec.id)
-      const fallback = gauge !== undefined ? gaugePlace(gauge.spec) : spec.id === 'label' ? LABEL_PLACE : null
+      const fallback = gauge !== undefined ? gaugePlace(gauge.spec) : spec.id === 'label' ? LABEL_PLACE : (spec.place ?? null)
       let cell: Cell
       if (spot !== undefined) {
         cell = spotToCell(spot, size, geometry)
@@ -1483,6 +1553,7 @@ async function restore(st: Runtime, $: Dollar): Promise<void> {
   st.root = await $.session.root()
   await adoptImages($, st.settings).catch(error => report($, error))
   // A reload leaves its panes up with nothing behind them.
+  await $.ui.close({ id: HOURS_PANE }).catch(() => undefined)
   await $.ui.close({ id: PICK_PANE }).catch(() => undefined)
   await $.ui.close({ id: ARRANGE_PANE }).catch(() => undefined)
   Object.assign(st.settings, await loadChoice($))
@@ -1704,6 +1775,11 @@ function parseCommand(text: string): Command | null {
   }
   if (/^(?:please\s+)?(?:arrange|edit|move|organi[sz]e)\s+(?:the\s+|my\s+)?(?:kitty\s+)?widgets(?:\s+please)?$/i.test(line)) {
     return { kind: 'arrange' }
+  }
+
+  const clock = /^(?:please\s+)?clock[\s-]+(in|out|report)(?:\s+please)?$/i.exec(line)
+  if (clock !== null) {
+    return { kind: 'clock', action: clock[1]!.toLowerCase() as 'in' | 'out' | 'report' }
   }
 
   const brightness = parseLevel(line, 'brightness', String.raw`dim|darken`, String.raw`brighten|lighten`, String.raw`darker|dimmer`, String.raw`brighter|lighter`)

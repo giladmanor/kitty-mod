@@ -101,6 +101,38 @@ export function pickerView(el: Elements, model: PickModel, on: PickHandlers): Re
   ) as RenderElement
 }
 
+// The `clock report` pane: what the hours widget's program says.
+export type HoursReport = {
+  project: string
+  since: string | null
+  periods: { title: string; total: string; days: [string, string][] }[]
+  notes: string[]
+}
+
+export function hoursView(el: Elements, report: HoursReport, on: { close: () => Promise<void> }): RenderElement {
+  const { Box, Text, Button } = el
+  return h(
+    Box,
+    { flexDirection: 'column' },
+    h(Text, { bold: true }, `Hours on ${report.project}`),
+    h(Text, { dimColor: true }, report.since === null ? 'Clocked out.' : `Clocked in since ${report.since}.`),
+    ...report.notes.map(note => h(Text, { key: note, color: 'warning' }, note)),
+    h(Box, { flexDirection: 'row' }, h(Button, { key: 'close', role: 'dismiss', label: 'Close', onPress: () => on.close() })),
+    h(
+      Box,
+      { overflowY: 'scroll', flexDirection: 'column' },
+      ...report.periods.map(period =>
+        h(
+          Box,
+          { key: period.title, flexDirection: 'column', marginTop: 1 },
+          h(Text, { bold: true }, `${period.title}: ${period.total}`),
+          ...period.days.map(([day, time]) => h(Text, { key: day }, `  ${day}   ${time}`)),
+        ),
+      ),
+    ),
+  ) as RenderElement
+}
+
 // The arranging canvas: what `arrange.ts` draws from. A widget's box in window cells.
 export type Block = { id: string; title: string; col: number; row: number; w: number; h: number }
 

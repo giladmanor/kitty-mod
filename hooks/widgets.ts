@@ -21,6 +21,8 @@ export type WidgetSpec = {
   command: string[]
   dir: string
   actions: WidgetAction[]
+  // Where a program widget goes until it is dragged, in pixels from a corner.
+  place?: { corner: Corner; marginX: number; margin: number }
 }
 
 // A widget's place: cells from a corner of the window.
@@ -70,7 +72,12 @@ export function parseManifest(text: string, id: string, dir: string): WidgetSpec
     .filter((a): a is WidgetAction => typeof a?.id === 'string' && ID.test(a.id) && typeof a.label === 'string')
     .slice(0, 6)
     .map(a => ({ id: a.id, label: string(a.label, a.id) }))
+  const at = raw.place as { corner?: unknown; x?: unknown; y?: unknown } | undefined
+  const place = typeof at === 'object' && at !== null && ['tl', 'tr', 'bl', 'br'].includes(at.corner as string)
+    ? { corner: at.corner as Corner, marginX: number(at.x, 40, 0, 4000), margin: number(at.y, 40, 0, 4000) }
+    : undefined
   return {
+    ...(place === undefined ? {} : { place }),
     id,
     title: string(raw.title, id),
     description: string(raw.description, ''),

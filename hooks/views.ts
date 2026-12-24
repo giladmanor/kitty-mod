@@ -174,9 +174,9 @@ export function arrangeView(
     { flexDirection: 'column' },
     h(
       Text,
-      { dimColor: !props.docked, wrap: 'truncate-end' },
+      props.docked ? { color: 'warning', bold: true, wrap: 'truncate-end' } : { dimColor: true, wrap: 'truncate-end' },
       props.docked
-        ? 'Click here to fill the window, then drag the widgets.'
+        ? 'Click in this panel first, then drag. Until then, widgets cannot be dragged.'
         : 'Drag widgets with the mouse, or Space to select and arrows to move. Enter when done.',
     ),
     h(

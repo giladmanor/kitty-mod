@@ -38,7 +38,7 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - **Arranging** (edit mode): the chosen widgets come in front of the text. Drag them with the mouse, or press Space to select one and move it with the arrows (Shift for 5 cells). A widget with controls shows its buttons at the top (the clock has 12/24h). `Done`, Enter, Esc or typing `done` puts them back behind the text, over the wallpaper. `arrange widgets` comes back to this at any time. Opened by typing that, the view starts beside the chat: click it once and it fills the window.
   - While arranging, no widget refreshes. Behind the text (background mode), each program widget runs on its own timer, as often as it asks.
   - Places are kept as cells from the nearest corner, per directory, so a resize keeps each widget by its corner.
-  - Shipped: **Clock**, **Git status** and **System** (CPU load and disk space), in [`widgets/`](widgets/), and **Hours** (below). See [every widget](#widgets).
+  - Shipped: **Clock**, **Git status** and **System** (CPU load, memory and disk space), in [`widgets/`](widgets/), and **Hours** (below). See [every widget](#widgets).
 
   ![The clock, git status and system widgets, two gauges and the label](docs/screenshots/widgets.png)
 - **Time tracking** (available now): count the hours you work on a project, to bill a customer or for yourself.
@@ -62,7 +62,7 @@ Each one as its program or template draws it, on a plain background in place of 
 | --- | --- | --- |
 | <img src="docs/screenshots/widget-clock.png" alt="Clock" width="220"><br>**Clock** | The time and date; a 12/24h button while arranging | `select widgets` |
 | <img src="docs/screenshots/widget-git.png" alt="Git status" width="280"><br>**Git status** | Changed and new files, and the last three commits | `select widgets` |
-| <img src="docs/screenshots/widget-system.png" alt="System" width="220"><br>**System** | CPU load and disk space used | `select widgets` |
+| <img src="docs/screenshots/widget-system.png" alt="System" width="200"><br>**System** | CPU load, memory and disk space used, as concentric arcs that turn red from 90% | `select widgets` |
 | <img src="docs/screenshots/widget-hours.png" alt="Hours" width="280"><br>**Hours** | Time clocked on this project: 🟢 in, ⚫ out | `clock in` |
 | <img src="docs/screenshots/widget-session.png" alt="Session gauge" width="150"><br>**Session gauge** | What is left of the five-hour token window, and when it resets | `add kitty tokens gauge` |
 | <img src="docs/screenshots/widget-weekly.png" alt="Weekly gauge" width="150"><br>**Weekly gauge** | What is left of the seven-day window | `add kitty tokens gauge` |

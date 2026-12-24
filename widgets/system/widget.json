@@ -1,8 +1,8 @@
 {
   "title": "System",
-  "description": "CPU load and disk space",
-  "width": 260,
-  "height": 120,
+  "description": "CPU load, memory and disk space",
+  "width": 240,
+  "height": 240,
   "every": 10,
   "command": ["python3", "widget.py"]
 }

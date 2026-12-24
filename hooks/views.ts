@@ -19,6 +19,7 @@ export type PickModel = {
 export type PickHandlers = {
   choose: (index: number) => Promise<void>
   typed: (text: string) => Promise<void>
+  changed: (text: string) => Promise<void>
   done: () => Promise<void>
   cancel: () => Promise<void>
 }
@@ -82,7 +83,7 @@ export function pickerView(el: Elements, model: PickModel, on: PickHandlers): Re
       { dimColor: true },
       widgets
         ? 'Click a widget or type its number to add or remove it, then Arrange. Esc cancels.'
-        : 'Click a picture or type its number. Esc cancels.',
+        : 'Click a picture or type its number. To add one, drop a picture file or a link here. Esc cancels.',
     ),
     h(
       Box,
@@ -91,7 +92,8 @@ export function pickerView(el: Elements, model: PickModel, on: PickHandlers): Re
         key: 'number',
         autoFocus: true,
         value: '',
-        placeholder: widgets ? 'number (empty: arrange)' : 'number, then Enter',
+        placeholder: widgets ? 'number (empty: arrange)' : 'number, or drop a picture',
+        onInput: (text: string) => on.changed(text),
         onSubmit: (text: string) => on.typed(text),
       }),
       widgets ? h(Button, { key: 'done', variant: 'primary', label: 'Arrange', onPress: () => on.done() }) : null,

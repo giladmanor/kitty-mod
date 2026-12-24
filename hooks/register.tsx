@@ -180,6 +180,9 @@ type Runtime = {
   picker: Omit<PickModel, 'columns'> | null
   editing: Editing | null
   report: HoursReport | null
+  // The picker's field: how long its text was, to tell a drop from typing; and a picture being added.
+  typedLength: number
+  adding: boolean
 }
 
 type CycleSpec = { images: string[]; index: number; where: string; shuffle?: boolean }
@@ -241,6 +244,8 @@ export const register: Register = (on, options) => {
     picker: null,
     editing: null,
     report: null,
+    typedLength: 0,
+    adding: false,
   }
 
   on('session.start', async ($, e, next) => {
@@ -301,6 +306,7 @@ export const register: Register = (on, options) => {
     return pickerView(el, { ...picker, columns: e.props.bodyColumns }, {
       choose: index => choose(st, $, index).catch(error => report($, error)),
       typed: text => typed(st, $, text).catch(error => report($, error)),
+      changed: text => changed(st, $, text).catch(error => report($, error)),
       done: () => chooseWidgets(st, $).catch(error => report($, error)),
       cancel: () => closePicker(st, $).catch(error => report($, error)),
     })
@@ -360,6 +366,16 @@ export const register: Register = (on, options) => {
     return closed
   })
 
+  // A picture dropped on the terminal while choosing a wallpaper lands in the prompt box: take it from there.
+  on('prompt.edit', ($, e, next) => {
+    const sources = st.picker?.kind === 'wallpaper' && e.key === undefined ? droppedSources(e.inputText) : null
+    if (sources === null) {
+      return next(e)
+    }
+    void addWallpapers(st, $, sources).catch(error => report($, error))
+    return { text: e.text, cursor: e.cursor }
+  })
+
   on('prompt.submit', async ($, e, next) => {
     if (e.command !== undefined || e.isMeta === true) {
       return next(e)
@@ -373,6 +389,29 @@ export const register: Register = (on, options) => {
     if (st.editing !== null && reply === 'done') {
       void finishArrange(st, $, true).catch(error => report($, error))
       return { drop: 'Widgets placed.' }
+    }
+    // A picture file dropped on the prompt box is an attachment there: Enter adds it.
+    const pictures = (e.attachments ?? []).filter(item => item.type === 'image')
+    if (st.picker?.kind === 'wallpaper' && pictures.length > 0 && e.text.replace(/\[Image #\d+\]/g, '').trim() === '') {
+      // The bytes can only be read while this prompt is being submitted.
+      const read: { base64: string; name: string }[] = []
+      for (const picture of pictures) {
+        const base64 = await readAttachment($, picture.id!).catch(() => null)
+        if (base64 !== null) {
+          read.push({ base64, name: picture.filename ?? 'dropped' })
+        }
+      }
+      if (read.length > 0) {
+        void addWallpapers(st, $, read).catch(error => report($, error))
+        void clearDropped($, e.text).catch(error => report($, error))
+        return { drop: 'Adding the picture to your wallpapers.' }
+      }
+    }
+    const sources = st.picker?.kind === 'wallpaper' ? droppedSources(e.text) : null
+    if (sources !== null) {
+      void addWallpapers(st, $, sources).catch(error => report($, error))
+      void clearDropped($, e.text).catch(error => report($, error))
+      return { drop: 'Adding the picture to your wallpapers.' }
     }
     const command = parseCommand(e.text)
     if (command === null) {
@@ -1188,6 +1227,7 @@ async function openPicker(st: Runtime, $: Dollar, kind: 'wallpaper' | 'widgets')
   }
   const picker = { kind, items, chosen, loading: true }
   st.picker = picker
+  st.typedLength = 0
   await $.ui.open({
     id: PICK_PANE, title: kind === 'wallpaper' ? 'Wallpapers' : 'Widgets',
     focus: true, placement: 'full', closeOnEscape: true,
@@ -1275,8 +1315,11 @@ async function typed(st: Runtime, $: Dollar, text: string): Promise<void> {
   if (picker === null) {
     return
   }
+  const sources = picker.kind === 'wallpaper' ? droppedSources(text) : null
   const index = pickNumber(text, picker.items.length)
-  if (index !== null) {
+  if (sources !== null) {
+    await addWallpapers(st, $, sources)
+  } else if (index !== null) {
     await choose(st, $, index)
   } else if (/^\s*(?:cancel|q)\s*$/i.test(text)) {
     await closePicker(st, $)
@@ -1284,6 +1327,71 @@ async function typed(st: Runtime, $: Dollar, text: string): Promise<void> {
     await chooseWidgets(st, $)
   } else {
     $.ui.toast(`${PLUGIN}: type a number from 1 to ${picker.items.length}, or "cancel"`)
+  }
+}
+
+/** A drop arrives in one change; typing adds a letter at a time and waits for Enter. */
+async function changed(st: Runtime, $: Dollar, text: string): Promise<void> {
+  const grown = text.length - st.typedLength
+  st.typedLength = text.length
+  const sources = st.picker?.kind === 'wallpaper' && grown > 1 ? droppedSources(text) : null
+  if (sources !== null) {
+    await addWallpapers(st, $, sources)
+  }
+}
+
+/** A submitted prompt's picture, whole, as base64; null when the engine cannot give it. */
+async function readAttachment($: Dollar, id: string): Promise<string | null> {
+  const bytes: string[] = []
+  let offset: number | undefined
+  do {
+    const media = await $.prompt.media({ id, ...(offset === undefined ? {} : { offset }) })
+    if (!('base64' in media) || media.base64 === undefined) {
+      return null
+    }
+    bytes.push(media.base64)
+    offset = media.next
+  } while (offset !== undefined)
+  return bytes.join('')
+}
+
+/**
+ * Copies or downloads dropped pictures (paths and addresses, or attached bytes)
+ * into the person's images folder, and shows the last one.
+ */
+async function addWallpapers(st: Runtime, $: Dollar, sources: (string | { base64: string; name: string })[]): Promise<void> {
+  if (st.adding) {
+    return
+  }
+  st.adding = true
+  try {
+    $.ui.toast(`${PLUGIN}: adding ${sources.length === 1 ? 'the picture' : `${sources.length} pictures`}…`)
+    const [folder] = await imageFolders($, st.settings)
+    const added: string[] = []
+    for (const source of sources) {
+      const { exitCode, stdout, stderr } = await $.process.run(
+        ['python3', `${$.plugin.root}/scripts/add_image.py`, folder!,
+          ...(typeof source === 'string' ? [source] : ['-', source.name])],
+        { timeoutMs: 90_000, ...(typeof source === 'string' ? {} : { stdin: source.base64 }) },
+      )
+      if (exitCode === 0) {
+        added.push(stdout.trim())
+      } else {
+        report($, stdout.trim() || stderr.trim().split('\n').at(-1) || `exit ${exitCode}`)
+      }
+    }
+    const image = added.at(-1)
+    if (image === undefined) {
+      return // the picker stays, to try again
+    }
+    if (st.picker !== null) {
+      await closePicker(st, $, false)
+    }
+    stopCycle(st, $)
+    await show(st, $, image, st.settings.fade)
+    $.ui.toast(`${PLUGIN}: added ${added.length === 1 ? basename(image) : `${added.length} pictures`} to your wallpapers`)
+  } finally {
+    st.adding = false
   }
 }
 
@@ -1918,6 +2026,23 @@ function parseLevel(
     return { by: (up ? 1 : -1) * step }
   }
   return null
+}
+
+/**
+ * What a drop pastes: file paths (the terminal escapes them with backslashes) or
+ * web addresses. Null unless all of the text is such.
+ */
+function droppedSources(text: string): string[] | null {
+  const whole = text.trim()
+  const words = (whole.match(/"[^"]*"|'[^']*'|(?:\\.|[^\s\\"'])+/g) ?? []).map(word =>
+    /^["']/.test(word) ? word.slice(1, -1) : word.replace(/\\(.)/g, '$1'),
+  )
+  const source = (word: string) => /^(?:https?|file):\/\/[^\s]+$/i.test(word) || (/^(?:~?\/)/.test(word) && isImage(word))
+  if (words.length > 0 && words.every(source)) {
+    return words
+  }
+  // A path with spaces, not escaped ("Copy as Pathname").
+  return /^(?:~?\/)[^\n]*$/.test(whole) && isImage(whole) ? [whole] : null
 }
 
 function unquote(text: string): string {

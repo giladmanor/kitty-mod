@@ -29,25 +29,45 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - `set the kitty label to <text>`: show your own text instead of the repo's name (up to 60 characters); `reset the kitty label` goes back to the name
 - **Remembered per directory** (available now): each directory (the session's project root) keeps its own setup: the background image, or the cycle and where it was, brightness, blur, transition, gauges on or off, and the label. A new session there, or one after `/clear` or a restart, opens with that setup. A directory that has none yet starts from the last setup used anywhere (and the options below), and keeps its own from then on. The setups are small JSON files in the mod's data folder (`kitty/projects/<name>-<hash>.json`), not in the repo, so nothing shows up in `git status`. Deleting one resets that directory.
 - **Choose a wallpaper from thumbnails** (available now): `select a wallpaper` (or `choose|pick|browse backgrounds`) opens a full-window, scrollable grid of numbered thumbnails of your images folder (up to 200). Click a picture, or type its number and press Enter. `Cancel`, `cancel` or Esc closes it and changes nothing.
+  - **Add a wallpaper by dropping it** while the picker is open. It is kept in your own images folder (`background-images/` in the mod's data folder, so updates keep it) and shown at once.
+    - A **file** from Finder: click the picker once, then drop it. Or drop it straight away, which attaches it to the prompt as `[Image #1]`, and press Enter (Claude Code may shrink a large picture attached this way; the click keeps the original).
+    - A **picture or link from a browser**, such as a Pinterest pin: drop it. A pin's page is followed to its picture, at its largest size. Only addresses on the public web are fetched, up to 40 MB, and only real image files are kept.
+    - Pictures from others are theirs: keep them for your own screen.
 - **Widgets** (available now): the three gauges, the label, and any program that draws an SVG.
   - `select widgets` (or `add a kitty widget`) opens the same kind of grid with a preview of each. Click the previews or type numbers to add (✓) or take away, then `Arrange` (or an empty Enter).
   - **Arranging** (edit mode): the chosen widgets come in front of the text. Drag them with the mouse, or press Space to select one and move it with the arrows (Shift for 5 cells). A widget with controls shows its buttons at the top (the clock has 12/24h). `Done`, Enter, Esc or typing `done` puts them back behind the text, over the wallpaper. `arrange widgets` comes back to this at any time. Opened by typing that, the view starts beside the chat: click it once and it fills the window.
   - While arranging, no widget refreshes. Behind the text (background mode), each program widget runs on its own timer, as often as it asks.
   - Places are kept as cells from the nearest corner, per directory, so a resize keeps each widget by its corner.
-  - Shipped: **Clock**, **Git status** and **System** (CPU load and disk space), in [`widgets/`](widgets/).
+  - Shipped: **Clock**, **Git status** and **System** (CPU load and disk space), in [`widgets/`](widgets/), and **Hours** (below). See [every widget](#widgets).
 
   ![The clock, git status and system widgets, two gauges and the label](docs/screenshots/widgets.png)
 - **Time tracking** (available now): count the hours you work on a project, to bill a customer or for yourself.
   - `clock in` starts the clock and `clock out` stops it. Clocking in adds the **Hours** widget to that project: one line behind the text, just above the gauges, with 🟢 to its left while clocked in and ⚫ when out. It reads `clocking today: 3h 25m` while clocked in, `clocked today 3h 25m` after clocking out, and `Clocked last time 3 days ago` when nothing was clocked today. Drag it with `arrange widgets`, or remove it with `select widgets`.
   - `clock report` opens a pane with this week (from Monday) and this month, day by day, in hours and minutes and in decimal hours. It opens beside the chat: click it to fill the window. `Close` or Esc closes it.
-  - The log is `.kitty-hours.csv` at the repo's top folder (the project folder outside git): one `start,end` line per session, with the time zone, so you can read, correct or import it. It is listed in `.git/info/exclude`, so it stays out of git without changing any committed file; `git add -f .kitty-hours.csv` if you do want it committed.
-  - Clocking in or out also lists the log in the project's `.claudeignore` (created if missing). Claude Code itself does not currently enforce that file; to stop Claude reading the log, add `"Read(./.kitty-hours.csv)"` to `permissions.deny` in the project's settings.
+  - The log is `.kitty-hours/<your git name>.csv` at the repo's top folder (the project folder outside git): one `start,end` line per session, with the time zone, so you can read, correct or import it. Each person has their own file, and the widget and report count yours.
+  - **The log is meant to be committed**: it is the team's time report. The folder gets a `README.md` telling AI agents to include it in the repo unless told otherwise. It is never committed for you; it goes in with your next commit. In a public repo, that publishes your working hours. To keep it out, add `/.kitty-hours/` to `.git/info/exclude`.
+  - Clocking in or out also lists the CSV files in the project's `.claudeignore` (created if missing). Claude Code itself does not currently enforce that file; to stop Claude reading them, add `"Read(./.kitty-hours/*.csv)"` to `permissions.deny` in the project's settings.
+  - A `.kitty-hours.csv` from 0.10 is moved into the folder, and the lines that hid it from git are removed.
   - The clock keeps running when Claude Code is closed, until you `clock out`; the report warns when it has run for over 12 hours. A session over midnight counts on both days.
 
-  ![The hours widget's line while clocked in](docs/screenshots/hours.png)
 - **Images** (planned): images floating over or beside the chat.
 - **Video / streaming** (planned): frames swapped in place.
 - **Pointer UI over images** (planned): clicks on a picture itself, with sub-cell positions.
+
+## Widgets
+
+Each one as its program or template draws it, on a plain background in place of your wallpaper (sample values).
+
+| Widget | What it shows | Add it with |
+| --- | --- | --- |
+| <img src="docs/screenshots/widget-clock.png" alt="Clock" width="220"><br>**Clock** | The time and date; a 12/24h button while arranging | `select widgets` |
+| <img src="docs/screenshots/widget-git.png" alt="Git status" width="280"><br>**Git status** | Changed and new files, and the last three commits | `select widgets` |
+| <img src="docs/screenshots/widget-system.png" alt="System" width="220"><br>**System** | CPU load and disk space used | `select widgets` |
+| <img src="docs/screenshots/widget-hours.png" alt="Hours" width="280"><br>**Hours** | Time clocked on this project: 🟢 in, ⚫ out | `clock in` |
+| <img src="docs/screenshots/widget-session.png" alt="Session gauge" width="150"><br>**Session gauge** | What is left of the five-hour token window, and when it resets | `add kitty tokens gauge` |
+| <img src="docs/screenshots/widget-weekly.png" alt="Weekly gauge" width="150"><br>**Weekly gauge** | What is left of the seven-day window | `add kitty tokens gauge` |
+| <img src="docs/screenshots/widget-context.png" alt="Context gauge" width="150"><br>**Context gauge** | How full the context window is; breathes red past 75% | `add kitty tokens gauge` |
+| <img src="docs/screenshots/widget-label.png" alt="Label" width="240"><br>**Label** | The repo's name and branch | `add kitty label` |
 
 ## Screenshots
 
@@ -170,7 +190,7 @@ python3 -m unittest discover -s tests -v
 
 `tests/test_kitty_bg.py` runs the helper against a pseudo-terminal and checks every byte it writes: only graphics commands, all silent (`q=2`), cursor saved and restored, pixels through shared memory (and that none is left behind) or inline, no frame files on disk, template expressions closed to Python, bad input failing cleanly with nothing written, the breathing loop sending no pixels and ending with Claude Code, a stale pid file killing nothing else, the arranging commands (placements only, cells, over and back under the text), and the CPU a breathing gauge costs. `tests/test_prompts.py` checks which prompts the mod answers itself, and that ordinary requests ("make the button brighter", "shuffle the array") still reach Claude.
 
-`claude plugin test .` mounts the pickers and the arranging pane against a fake engine: choosing by number and by click, cancelling, dragging, widgets leaving their timers while arranged, and the clock commands and report.
+`claude plugin test .` mounts the pickers and the arranging pane against a fake engine: choosing by number and by click, cancelling, dragging, widgets leaving their timers while arranged, and the clock commands and report. `tests/test_hours.py` checks the time log and its totals, and `tests/test_add_image.py` what a dropped picture or link may fetch.
 
 ## License
 

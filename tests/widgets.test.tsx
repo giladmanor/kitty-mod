@@ -30,7 +30,9 @@ function engine(on: Parameters<Parameters<typeof test>[1]>[1]) {
     const argv = e.argv
     ran.push(argv)
     const words = argv.join(' ')
-    const stdout = words.includes('hours/widget.py')
+    const stdout = words.includes('add_image.py')
+      ? '/data/background-images/new.jpg'
+      : words.includes('hours/widget.py')
       ? argv[2] === 'report'
         ? JSON.stringify({
             project: 'repo', since: '09:00', notes: [],
@@ -227,4 +229,19 @@ test('clock in runs the hours program in the project', async ($, on) => {
   await settle()
   const run = ran.find(argv => argv.some(part => part.endsWith('/widgets/hours/widget.py')))!
   expect(run.slice(2)).toEqual(['in', '/repo'])
+})
+
+test('a picture dropped on the wallpaper picker is added and shown', async ($, on) => {
+  const { ran } = engine(on)
+
+  await $.prompt.submit({ text: 'select a wallpaper' })
+  await settle()
+  const ui = await $.ui.mount(pane('kitty-pick'))
+  await ui.input({ key: 'number', text: '/tmp/new.jpg', kind: 'change' })
+  await settle()
+
+  const added = ran.find(argv => argv.some(part => part.endsWith('/scripts/add_image.py')))!
+  expect(added.slice(2)).toEqual(['/data/background-images', '/tmp/new.jpg'])
+  expect(helper(ran, 'show').at(-1)?.at(-1)).toBe('/data/background-images/new.jpg')
+  await ui.unmount()
 })

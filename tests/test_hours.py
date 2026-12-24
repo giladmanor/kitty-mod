@@ -1,4 +1,4 @@
-"""The hours widget: its log, its totals, and that the log stays out of git."""
+"""The hours widget: its log, its totals, and that the log is part of the repo."""
 
 import datetime as dt
 import importlib.util
@@ -22,7 +22,7 @@ class Hours(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.folder, True)
-        self.log = os.path.join(self.folder, hours.NAME)
+        self.log = hours.log_path(self.folder)
 
     def git(self, *args):
         return subprocess.run(['git', '-C', self.folder, *args], capture_output=True, text=True, check=True).stdout
@@ -59,7 +59,7 @@ class Hours(unittest.TestCase):
         hours.clock(self.folder, 'in', at('2026-12-02T09:00'))
         hours.clock(self.folder, 'out', at('2026-12-02T10:00'))
         with open(os.path.join(self.folder, '.claudeignore')) as f:
-            self.assertEqual(f.read(), f'node_modules\n/{hours.NAME}\n')
+            self.assertEqual(f.read(), 'node_modules\n/.kitty-hours/*.csv\n')
 
     def test_widget_line(self):
         line = lambda text: hours.line(self.folder, at(text))
@@ -72,6 +72,7 @@ class Hours(unittest.TestCase):
         self.assertEqual(line('2026-12-05T08:00'), 'Clocked last time 3 days ago')
 
     def test_bad_lines_are_kept_and_reported(self):
+        os.makedirs(os.path.dirname(self.log))
         with open(self.log, 'w') as f:
             f.write('start,end\nnot a time,\n')
         hours.clock(self.folder, 'in', at('2026-12-02T09:00'))
@@ -80,16 +81,38 @@ class Hours(unittest.TestCase):
         self.assertEqual(len(report['notes']), 2)  # forgotten clock out, unreadable line
 
     @unittest.skipIf(shutil.which('git') is None, 'needs git')
-    def test_log_stays_out_of_git(self):
+    def test_log_is_part_of_the_repo_with_a_readme_for_agents(self):
         self.git('init', '-q')
+        self.git('config', 'user.name', 'Dana Levi')
         hours.clock(self.folder, 'in', at('2026-12-02T09:00'))
-        hours.clock(self.folder, 'out', at('2026-12-02T10:00'))
-        self.assertEqual(self.git('status', '--porcelain', '--untracked-files=all'), '?? .claudeignore\n')
-        with open(os.path.join(self.folder, '.git', 'info', 'exclude')) as f:
-            self.assertEqual(f.read().count(hours.NAME), 1)
+        self.assertEqual(self.git('status', '--porcelain', '--untracked-files=all').split(),
+                         ['??', '.claudeignore', '??', '.kitty-hours/README.md', '??', '.kitty-hours/dana-levi.csv'])
+        # Another person's clock is their own.
+        self.git('config', 'user.name', 'Noa')
+        self.assertEqual(hours.clock(self.folder, 'out', at('2026-12-02T10:00')), 'Not clocked in. Say "clock in".')
+
+    @unittest.skipIf(shutil.which('git') is None, 'needs git')
+    def test_an_old_log_is_moved_and_no_longer_hidden(self):
+        self.git('init', '-q')
+        self.git('config', 'user.name', 'Dana')
+        exclude = os.path.join(self.folder, '.git', 'info', 'exclude')
+        os.makedirs(os.path.dirname(exclude), exist_ok=True)
+        for path, text in ((exclude, '*.tmp\n/.kitty-hours.csv\n'),
+                           (os.path.join(self.folder, '.claudeignore'), '/.kitty-hours.csv\n'),
+                           (os.path.join(self.folder, hours.OLD), 'start,end\n2026-12-02T09:00:00+00:00,\n')):
+            with open(path, 'w') as f:
+                f.write(text)
+        self.assertIn('clocking today', hours.line(self.folder, at('2026-12-02T12:00')))
+        self.assertFalse(os.path.exists(os.path.join(self.folder, hours.OLD)))
+        with open(exclude) as f:
+            self.assertEqual(f.read(), '*.tmp\n')
+        with open(os.path.join(self.folder, '.claudeignore')) as f:
+            self.assertEqual(f.read(), '/.kitty-hours/*.csv\n')
+        self.assertIn('.kitty-hours/dana.csv', self.git('status', '--porcelain', '--untracked-files=all'))
 
     def test_a_linked_log_is_left_alone(self):
         target = os.path.join(self.folder, 'target')
+        os.makedirs(os.path.dirname(self.log))
         os.symlink(target, self.log)
         with self.assertRaises(SystemExit):
             hours.clock(self.folder, 'in', at('2026-12-02T09:00'))

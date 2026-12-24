@@ -266,6 +266,28 @@ class ClearKeepsTheGraphics(unittest.TestCase):
 
 
 @unittest.skipIf(shutil.which('node') is None, 'needs node')
+class Drops(unittest.TestCase):
+    """What a drop on the wallpaper picker pastes, and what is left to be typed text."""
+
+    def test_dropped_sources(self):
+        cases = {
+            r'/Users/me/My\ Pictures/a\ \(1\).jpg ': ['/Users/me/My Pictures/a (1).jpg'],
+            '/tmp/a.png /tmp/b.webp': ['/tmp/a.png', '/tmp/b.webp'],
+            '/tmp/holiday photo.jpg': ['/tmp/holiday photo.jpg'],
+            r'https://www.pinterest.com/pin/123/\?a=1\&b=2': ['https://www.pinterest.com/pin/123/?a=1&b=2'],
+            'file:///tmp/a.jpg': ['file:///tmp/a.jpg'],
+            '3': None,
+            '/clear': None,
+            'see https://example.com/a.jpg': None,
+            'look at /tmp/a.jpg please': None,
+        }
+        results = run_module(f'{json.dumps(list(cases))}.map(droppedSources)')
+        for (text, expected), found in zip(cases.items(), results):
+            with self.subTest(text=text):
+                self.assertEqual(found, expected)
+
+
+@unittest.skipIf(shutil.which('node') is None, 'needs node')
 class HelperArguments(unittest.TestCase):
     """Issue #3: the module's `show` arguments must parse in the helper (they did not in 0.7.0)."""
 

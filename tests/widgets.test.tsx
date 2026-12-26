@@ -21,6 +21,9 @@ const MANIFEST = JSON.stringify({
 })
 
 /** A fake engine: two wallpapers, one program widget, and a record of what was run. */
+// What `live.py list` says; empty unless a test sets it.
+const moving: { id: string; title: string; description: string; thumb: string | null }[] = []
+
 function engine(on: Parameters<Parameters<typeof test>[1]>[1]) {
   const ran: string[][] = []
   const timers: number[] = []
@@ -39,6 +42,8 @@ function engine(on: Parameters<Parameters<typeof test>[1]>[1]) {
             periods: [{ title: 'This week', total: '3h 00m  (3.00 h)', days: [['Mon 01 Dec', '3h 00m  (3.00 h)']] }],
           })
         : 'Clocked in at 09:00.'
+      : words.includes('live.py') && words.endsWith(' list') && moving.length > 0
+      ? JSON.stringify(moving)
       : words.includes(' geometry')
       ? '{"cols":120,"rows":40,"xpixels":1200,"ypixels":800}'
       : words.includes(' thumbs ')
@@ -111,6 +116,30 @@ test('a wallpaper is picked by its number', async ($, on) => {
   const shown = helper(ran, 'show')
   expect(shown.at(-1)?.at(-1)).toBe('/data/background-images/b.jpg')
   await ui.unmount()
+})
+
+test('a live wallpaper is listed first and starts its animation; a picture stops it', async ($, on) => {
+  const { ran } = engine(on)
+  moving.push({ id: 'spirals', title: 'Spirals', description: '', thumb: '/t/live.png' })
+  const live = () => ran.filter(argv => argv.join(' ').includes('live.py')).map(argv => argv.slice(6))
+
+  await $.prompt.submit({ text: 'select a wallpaper' })
+  await settle()
+  let ui = await $.ui.mount(pane('kitty-pick'))
+  expect((await ui.find({ type: 'Button', text: /\[1\] \u25b6 Spirals/ })) !== undefined).toBe(true)
+  await ui.input({ key: 'number', text: '1' })
+  await settle()
+  expect(live()).toContainEqual(['start', 'spirals'])
+  await ui.unmount()
+
+  await $.prompt.submit({ text: 'select a wallpaper' })
+  await settle()
+  ui = await $.ui.mount(pane('kitty-pick'))
+  await ui.input({ key: 'number', text: '2' })
+  await settle()
+  expect(live()).toContainEqual(['stop'])
+  await ui.unmount()
+  moving.length = 0
 })
 
 test('the dropped command is cleared from the prompt', async ($, on) => {

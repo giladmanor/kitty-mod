@@ -61,6 +61,8 @@ const LABEL_MAX = 60
 const CLEAR_REDRAW_MS = 500
 // The full panes: choosing a wallpaper or widgets, and arranging the widgets.
 const PICK_PANE = 'kitty-pick'
+// A moving wallpaper is kept and shown under this name, e.g. "live:spirals".
+const LIVE = 'live:'
 const ARRANGE_PANE = 'kitty-arrange'
 const HOURS_PANE = 'kitty-hours'
 // How long a dropped command takes to come back to the prompt box.
@@ -201,6 +203,8 @@ type Command =
   | { kind: 'label'; on: boolean; text?: string }
   | { kind: 'pick'; what: 'wallpaper' | 'widgets' }
   | { kind: 'arrange' }
+  | { kind: 'fps'; value: number }
+  | { kind: 'load' }
   | { kind: 'clock'; action: 'in' | 'out' | 'report' }
 
 export const register: Register = (on, options) => {
@@ -279,6 +283,9 @@ export const register: Register = (on, options) => {
     st.picker = null
     st.report = null
     st.labelDrawn = null
+    if (st.current?.startsWith(LIVE)) {
+      await live($, ['stop']).catch(() => undefined)
+    }
     await run(st, $, ['clear']).catch(() => undefined)
     return next(e)
   })
@@ -289,7 +296,7 @@ export const register: Register = (on, options) => {
     if (e.surface === 'terminal' && (e.plugin === undefined || e.plugin === PLUGIN)) {
       const size = `${e.props.columns}x${e.props.rows}`
       if (st.lastSize !== null && size !== st.lastSize && st.current !== null) {
-        void run(st, $, ['refresh']).catch(error => report($, error))
+        void refreshScreen(st, $).catch(error => report($, error))
       }
       st.lastSize = size
     }
@@ -431,6 +438,15 @@ export const register: Register = (on, options) => {
         }
       }
 
+      case 'fps': {
+        const said = await live($, ['fps', String(command.value)]).catch(errorText)
+        return { drop: `Live wallpaper: ${said}.` }
+      }
+
+      case 'load': {
+        return { drop: await live($, ['status']).catch(errorText) }
+      }
+
       case 'arrange': {
         if (!(await openArrange(st, $))) {
           return { drop: 'No widgets to arrange. Say "select widgets".' }
@@ -506,6 +522,9 @@ export const register: Register = (on, options) => {
       case 'brightness':
       case 'blur': {
         const field = command.kind
+        if (st.current?.startsWith(LIVE)) {
+          return { drop: `The live wallpaper has no ${field} setting.` }
+        }
         const [min, max] = field === 'brightness' ? [0, 100] : [0, 50]
         const before = settings[field]
         const value = Math.round(clamp(command.set ?? before + (command.by ?? 0), min, max))
@@ -639,13 +658,52 @@ async function tool($: Dollar, args: string[]): Promise<string> {
 }
 
 function run(st: Runtime, $: Dollar, args: string[]): Promise<string> {
-  const result = st.queue.then(() => helper($, args))
+  return inTurn(st, () => helper($, args))
+}
+
+/** One write to the terminal at a time. */
+function inTurn(st: Runtime, job: () => Promise<string>): Promise<string> {
+  const result = st.queue.then(job)
   st.queue = result.catch(() => undefined)
   return result
 }
 
+/** Runs scripts/live.py: the moving wallpapers. */
+async function live($: Dollar, args: string[]): Promise<string> {
+  const env = await $.process.hookEnv()
+  const cache = `${env.CLAUDE_PLUGIN_DATA ?? `${$.plugin.root}/.cache`}/kitty`
+  const { exitCode, stdout, stderr } = await $.process.run(
+    ['python3', `${$.plugin.root}/scripts/live.py`, '--cache', cache, '--pid', env.CLAUDE_PID ?? '0', ...args],
+    { timeoutMs: 120_000 },
+  )
+  const said = stdout.trim() || stderr.trim().split('\n').at(-1) || `exit ${exitCode}`
+  if (exitCode !== 0) {
+    throw new Error(said)
+  }
+  return said
+}
+
+/** Sends what is on screen again, after a resize, a `/clear` or arranging. */
+async function refreshScreen(st: Runtime, $: Dollar): Promise<void> {
+  if (st.current?.startsWith(LIVE)) {
+    await run(st, $, ['refresh', '--overlays-only'])
+    await live($, ['redraw'])
+  } else {
+    await run(st, $, ['refresh'])
+  }
+}
+
 async function show(st: Runtime, $: Dollar, image: string, fade: number, transition?: string): Promise<string> {
-  const said = await run(st, $, showArgs(st.settings, image, fade, transition))
+  const wasLive = st.current?.startsWith(LIVE) === true
+  let said: string
+  if (image.startsWith(LIVE)) {
+    said = await inTurn(st, () => live($, ['start', image.slice(LIVE.length)]))
+  } else {
+    if (wasLive) {
+      await inTurn(st, () => live($, ['stop']))
+    }
+    said = await run(st, $, showArgs(st.settings, image, fade, transition))
+  }
   st.current = image
   await saveProject(st, $)
   return said
@@ -1202,6 +1260,18 @@ async function closeReport(st: Runtime, $: Dollar): Promise<void> {
 // ---------------------------------------------------------------------------
 // Choosing: thumbnails of the wallpapers or the widgets, in a full pane.
 
+/** The moving wallpapers as picker cards; their thumbnails carry a play mark. */
+async function liveItems($: Dollar): Promise<PickItem[]> {
+  try {
+    const found = JSON.parse(await live($, ['list'])) as { id: string; title: string; description: string; thumb: string | null }[]
+    return found.map(one => ({
+      id: LIVE + one.id, title: `\u25b6 ${one.title}`, description: one.description, thumb: one.thumb, width: 390, height: 210,
+    }))
+  } catch {
+    return []
+  }
+}
+
 async function openPicker(st: Runtime, $: Dollar, kind: 'wallpaper' | 'widgets'): Promise<boolean> {
   if (st.editing !== null) {
     await finishArrange(st, $, true)
@@ -1213,6 +1283,7 @@ async function openPicker(st: Runtime, $: Dollar, kind: 'wallpaper' | 'widgets')
     items = images.map(image => ({
       id: image, title: basename(image), description: '', thumb: null, width: 390, height: 210,
     }))
+    items.unshift(...(await liveItems($)))
     chosen = st.current === null ? [] : [st.current]
     if (items.length === 0) {
       return false
@@ -1257,8 +1328,11 @@ async function loadThumbs(st: Runtime, $: Dollar, picker: Omit<PickModel, 'colum
   for (let at = 0; at < picker.items.length && st.picker === picker; at += THUMB_BATCH) {
     const batch = picker.items.slice(at, at + THUMB_BATCH)
     if (picker.kind === 'wallpaper') {
-      const paths = JSON.parse(await tool($, ['--cache', cache, 'thumbs', ...batch.map(item => item.id)])) as (string | null)[]
-      batch.forEach((item, i) => (item.thumb = paths[i] ?? null))
+      const stills = batch.filter(item => !item.id.startsWith(LIVE))
+      if (stills.length > 0) {
+        const paths = JSON.parse(await tool($, ['--cache', cache, 'thumbs', ...stills.map(item => item.id)])) as (string | null)[]
+        stills.forEach((item, i) => (item.thumb = paths[i] ?? null))
+      }
     } else {
       for (const item of batch) {
         item.thumb = await widgetPreview(st, $, item.id).catch(() => null)
@@ -1407,7 +1481,7 @@ async function closePicker(st: Runtime, $: Dollar, redraw = true): Promise<void>
 async function redrawBackground(st: Runtime, $: Dollar): Promise<void> {
   await $.clock.sleep(PANE_SETTLE_MS)
   if (st.current !== null) {
-    await run(st, $, ['refresh'])
+    await refreshScreen(st, $)
   }
 }
 
@@ -1637,7 +1711,7 @@ async function finishArrange(st: Runtime, $: Dollar, close: boolean): Promise<vo
 async function afterClear(st: Runtime, $: Dollar): Promise<void> {
   await $.clock.sleep(CLEAR_REDRAW_MS)
   if (st.current !== null) {
-    await run(st, $, ['refresh'])
+    await refreshScreen(st, $)
   }
   for (const gauge of st.gauges) {
     if (gauge.drawn !== null) {
@@ -1670,7 +1744,11 @@ async function restore(st: Runtime, $: Dollar): Promise<void> {
     applyProject(st.settings, setup)
   }
   const cycle = await relocateCycle($, st.settings, setup !== null ? (setup.cycle ?? null) : await loadCycle($))
-  const kept = setup?.image === undefined ? undefined : ((await findImage($, st.settings, setup.image)) ?? undefined)
+  const kept = setup?.image === undefined
+    ? undefined
+    : setup.image.startsWith(LIVE)
+      ? setup.image
+      : ((await findImage($, st.settings, setup.image)) ?? undefined)
   const own = setup === null ? undefined : (cycle?.images[cycle.index] ?? kept)
   let shown = false
   if (own !== undefined) {
@@ -1856,8 +1934,100 @@ async function labelValues($: Dollar, root: string, text: string): Promise<{ nam
 
 const BACKGROUND = String.raw`(?:the\s+)?(?:background|wallpaper)(?:\s+image)?`
 
+/** The command words that may be misspelt. Real words near each other ("darken", "darker") are all listed, so none becomes another. */
+const COMMAND_WORDS = [
+  'wallpaper', 'wallpapers', 'background', 'backgrounds', 'widget', 'widgets', 'gauge', 'gauges', 'label', 'watermark',
+  'select', 'choose', 'browse', 'arrange', 'shuffle', 'cycle', 'cycling', 'change', 'switch', 'remove',
+  'brightness', 'brighten', 'brighter', 'darken', 'darker', 'kitty',
+]
+
+/** The prompt's command, also with near-miss spellings ("select wallapaer"); null when it is for the model. */
 function parseCommand(text: string): Command | null {
+  const exact = parseExact(text)
+  if (exact !== null || text.length > 500) {
+    return exact
+  }
+  // Names a person gives (paths, folders, label text) are never respelt: with
+  // everything respelt, only a command without one is taken.
+  const whole = respell(text)
+  const command = whole === text ? null : parseExact(whole)
+  if (command !== null) {
+    switch (command.kind) {
+      case 'path':
+      case 'transition':
+      case 'interval': // matches anywhere in a sentence: too loose for a guess
+        break
+      case 'cycle':
+        if (command.folder === null) return command
+        break
+      case 'label':
+        if (!command.text) return command
+        break
+      default:
+        return command
+    }
+  }
+  // "change wallapaer to ~/sea.jpg": only what is before "to" is respelt.
+  const to = /\s+to\s/i.exec(text)
+  if (to === null) {
+    return null
+  }
+  const head = text.slice(0, to.index)
+  const fixed = respell(head)
+  const named = fixed === head ? null : parseExact(fixed + text.slice(to.index))
+  return named !== null && (named.kind === 'path' || named.kind === 'label') ? named : null
+}
+
+/** Puts right each word that is nearly a command word: one slip, or two in a word of eight letters or more. */
+function respell(text: string): string {
+  return text.replace(/[a-z]{5,}/gi, found => {
+    const word = found.toLowerCase()
+    // "changed", "removes": another form of the word, not a slip.
+    if (COMMAND_WORDS.some(known => word === known || (word.startsWith(known) && /^(?:s|d|r|ed|er|ing)$/.test(word.slice(known.length))))) {
+      return found
+    }
+    let best = found
+    let least = word.length >= 8 ? 3 : 2
+    for (const known of COMMAND_WORDS) {
+      const slips = Math.abs(known.length - word.length) < least ? editDistance(word, known) : least
+      if (slips < least) {
+        best = known
+        least = slips
+      }
+    }
+    return best
+  })
+}
+
+/** Letters added, dropped, changed or swapped with their neighbour. */
+function editDistance(a: string, b: string): number {
+  const rows = [Array.from({ length: b.length + 1 }, (_, j) => j)]
+  for (let i = 1; i <= a.length; i++) {
+    const row = [i]
+    for (let j = 1; j <= b.length; j++) {
+      const same = a[i - 1] === b[j - 1]
+      let cost = Math.min(rows[i - 1]![j]! + 1, row[j - 1]! + 1, rows[i - 1]![j - 1]! + (same ? 0 : 1))
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        cost = Math.min(cost, rows[i - 2]![j - 2]! + 1)
+      }
+      row.push(cost)
+    }
+    rows.push(row)
+  }
+  return rows[a.length]![b.length]!
+}
+
+function parseExact(text: string): Command | null {
   const line = text.trim().replace(/[.!]+$/, '')
+
+  // "live fps 15", "set the wallpaper refresh rate to 30", "wallpaper load"
+  const fps = /^(?:set\s+)?(?:the\s+)?(?:live(?:\s+wallpaper)?|wallpaper|background)\s+(?:fps|refresh\s+rate|frame\s+rate)\s+(?:to\s+)?(\d+)(?:\s*fps)?$/i.exec(line)
+  if (fps !== null) {
+    return { kind: 'fps', value: Math.min(60, Math.max(1, Number(fps[1]))) }
+  }
+  if (/^(?:show\s+)?(?:the\s+)?(?:live(?:\s+wallpaper)?|wallpaper)\s+(?:load|stats)$/i.test(line)) {
+    return { kind: 'load' }
+  }
 
   if (/^stop\s+(?:the\s+)?cycl(?:e|ing)(?:\s+(?:the\s+)?(?:backgrounds?|wallpapers?))?$/i.test(line)) {
     return { kind: 'stop' }

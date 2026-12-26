@@ -4,6 +4,27 @@ A [Claude Code](https://claude.com/claude-code) mod for images, video and pointe
 
 It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` pointer events) and targets terminals that speak the kitty graphics protocol, such as Ghostty and kitty.
 
+## Live wallpapers
+
+Say `select a wallpaper`: the moving ones come first, with a ▶ badge. Choosing one builds it (needs a
+C compiler: `xcode-select --install`) and starts `kitty-live`, a small process that runs the animation
+and paints only the tiles that changed. Choosing a picture stops it. Each directory remembers its choice.
+
+| Say | Does |
+|---|---|
+| `live fps 15` | changes the refresh rate (1 to 60, default 25), at once |
+| `wallpaper load` | shows the rate reached, CPU and memory, and data sent to the terminal |
+
+Measured with Spirals in a 3440 × 1359 Ghostty window (CPU, percent of one core; GPU not measured):
+
+| Refresh | Terminal | kitty-live | Animation |
+|---|---|---|---|
+| 25 fps | 39% | 5.4% | 1.7% |
+| 15 fps | 29% | 4.2% | 1.4% |
+| 10 fps | 21% | 3.2% | 1.1% |
+
+The idle terminal used under 1%. To write an animation, see `animations/PROMPT.md`.
+
 ## Features
 
 - **Background image** (available now): a full-resolution picture behind the chat, drawn with the kitty graphics protocol under the text and the cells' background colours (so text selection and coloured rows stay visible), cropped to fill the window, dimmed (and optionally blurred) so text stays readable. It stays fixed while the conversation scrolls, and is re-sent when the window is resized.
@@ -28,7 +49,7 @@ It is built on Claude Code's mod API (`Raster`, `Image`, `$.ui.blit`, `Client` p
   - `add kitty label` / `remove kitty label` (or `show|hide the background label`, `… watermark`)
   - `set the kitty label to <text>`: show your own text instead of the repo's name (up to 60 characters); `reset the kitty label` goes back to the name
 - **Remembered per directory** (available now): each directory (the session's project root) keeps its own setup: the background image, or the cycle and where it was, brightness, blur, transition, gauges on or off, and the label. A new session there, or one after `/clear` or a restart, opens with that setup. A directory that has none yet starts from the last setup used anywhere (and the options below), and keeps its own from then on. The setups are small JSON files in the mod's data folder (`kitty/projects/<name>-<hash>.json`), not in the repo, so nothing shows up in `git status`. Deleting one resets that directory.
-- **Choose a wallpaper from thumbnails** (available now): `select a wallpaper` (or `choose|pick|browse backgrounds`) opens a full-window, scrollable grid of numbered thumbnails of your images folder (up to 200). Click a picture, or type its number and press Enter. `Cancel`, `cancel` or Esc closes it and changes nothing.
+- **Choose a wallpaper from thumbnails** (available now): `select a wallpaper` (or `choose|pick|browse backgrounds`) opens a full-window, scrollable grid of numbered thumbnails of your images folder (up to 200). Click a picture, or type its number and press Enter. `Cancel`, `cancel` or Esc closes it and changes nothing. Near-miss spellings (`select wallapaer`) work too, here and in the other commands; paths and names are used as typed.
   - **Add a wallpaper by dropping it** while the picker is open. It is kept in your own images folder (`background-images/` in the mod's data folder, so updates keep it) and shown at once.
     - A **file** from Finder: click the picker once, then drop it. Or drop it straight away, which attaches it to the prompt as `[Image #1]`, and press Enter (Claude Code may shrink a large picture attached this way; the click keeps the original).
     - A **picture or link from a browser**, such as a Pinterest pin: drop it. A pin's page is followed to its picture, at its largest size. Only addresses on the public web are fetched, up to 40 MB, and only real image files are kept.

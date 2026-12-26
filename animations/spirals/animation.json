@@ -1,0 +1,5 @@
+{
+  "title": "Spirals",
+  "description": "Nautilus spirals that grow from seeds",
+  "sources": ["main.c", "spiral.c"]
+}

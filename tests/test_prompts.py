@@ -44,6 +44,17 @@ TAKEN = {
     'clock in': {'kind': 'clock', 'action': 'in'},
     'Clock out.': {'kind': 'clock', 'action': 'out'},
     'clock report': {'kind': 'clock', 'action': 'report'},
+    # Near-miss spellings; paths and names are left as typed.
+    'select wallapaer': {'kind': 'pick', 'what': 'wallpaper'},
+    'slect a wallpapper': {'kind': 'pick', 'what': 'wallpaper'},
+    'chose backgroud': {'kind': 'pick', 'what': 'wallpaper'},
+    'select wigdets': {'kind': 'pick', 'what': 'widgets'},
+    'arange widgets': {'kind': 'arrange'},
+    'dim the backround': {'kind': 'brightness', 'by': -10},
+    'hide the guage': {'kind': 'gauge', 'on': False},
+    'shufle backgrounds': {'kind': 'cycle', 'folder': None, 'recursive': False, 'shuffle': True},
+    'change wallapaer to ~/wallpapper/backgroud.jpg': {'kind': 'path', 'path': '~/wallpapper/backgroud.jpg'},
+    'set the kitty lable to Wigdet Co': {'kind': 'label', 'on': True, 'text': 'Wigdet Co'},
 }
 
 PASSED_ON = [
@@ -74,6 +85,16 @@ PASSED_ON = [
     'clock in the timestamp on each request',
     'what does clock out mean in the datasheet?',
     'add a clock report to the dashboard',
+    'arrange the widget',
+    'removed the gauge',
+    'select the foreground',
+    'select gadgets',
+    'change the backgroud color of the header to blue',
+    'why does the wallapaer code crash?',
+    'fix the recycle job that runs every 5 seconds',
+    'cycel the logs every 5 seconds',
+    'add a wigdet',
+    'remove the lable',
 ]
 
 

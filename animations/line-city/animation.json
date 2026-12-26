@@ -1,0 +1,5 @@
+{
+  "title": "Line City",
+  "description": "Straight lines that grow, cast colour to their right and stop at each other",
+  "sources": ["main.c", "city.c"]
+}
